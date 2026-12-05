@@ -15,7 +15,13 @@ import {
   type QualityTier,
 } from './core/settings';
 import { EventBus } from './core/events';
+import { assetUrl } from './core/assets';
 import { clamp, clamp01, formatNumber } from './core/math';
+import {
+  FIRE_IMPACT_ENERGY,
+  GLASS_IMPACT_ENERGY,
+  impactStrength,
+} from './game/crash';
 import { PhysicsClient } from './physics/client';
 import { WasmKernel } from './physics/wasm';
 import type {
@@ -32,13 +38,14 @@ import { Sky } from './render/sky';
 import { ParticleSystem } from './render/effects';
 import { SkidMarks } from './render/effects';
 import { WorldView } from './render/worldMesh';
-import { createMaterials, type MaterialLibrary } from './render/materials';
+import { cloneMaterials, createMaterials, type MaterialLibrary } from './render/materials';
 import {
   applySnapshotToModel,
   buildCarModel,
   setCarPaint,
   type CarModel,
 } from './render/carMesh';
+import { carModelUrl, fitModel, loadCarAsset, type CarAsset } from './render/carAssets';
 import { AudioEngine } from './audio/audio';
 import { CameraRig } from './game/cameras';
 import { createDriftState, updateDrift, type DriftState } from './game/drift';
@@ -92,6 +99,8 @@ class Game {
   private worldView: WorldView | null = null;
   private playerModel: CarModel | null = null;
   private trafficModels = new Map<string, CarModel>();
+  /** the imported models of the vehicles, loaded once at boot */
+  private carAssets = new Map<string, CarAsset>();
   private trafficIds: string[] = [];
   private nodeBlocks = new Map<string, number>();
   private drift: DriftState = createDriftState();
@@ -135,7 +144,7 @@ class Game {
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       window.addEventListener('load', () => {
         navigator.serviceWorker
-          .register(new URL('sw.js', document.baseURI).href, { scope: './' })
+          .register(assetUrl('sw.js'), { scope: './' })
           .catch((err) => console.warn('[pwa] service worker registration failed', err));
       });
     }
@@ -178,8 +187,11 @@ class Game {
     this.skidMarks = new SkidMarks(this.renderer.scene, quality === 'low' ? 320 : 900);
     this.materials = createMaterials({ mobile: isTouchDevice() });
 
+    await step(36, 'Loading car models…');
+    await this.preloadCarAssets();
+
     await step(42, 'Loading physics kernel…');
-    const wasmUrl = new URL('wasm/kernel.wasm', document.baseURI).href;
+    const wasmUrl = assetUrl('wasm/kernel.wasm');
     this.kernel = await WasmKernel.load(wasmUrl);
 
     await step(56, 'Starting physics worker…');
@@ -388,6 +400,53 @@ class Game {
     return Math.max(48, Math.min(base, Math.round(size / 8)));
   }
 
+  /**
+   * Loads the imported models of the vehicles.  They are fetched once and
+   * kept, so switching cars in the garage does not stall.
+   */
+  private async preloadCarAssets() {
+    const names = new Set<string>();
+    for (const v of VEHICLES) if (v.model) names.add(v.model);
+    await Promise.all(
+      [...names].map(async (name) => {
+        try {
+          this.carAssets.set(name, await loadCarAsset(carModelUrl(name)));
+        } catch (err) {
+          console.warn(`[cars] could not load the model "${name}"`, err);
+        }
+      }),
+    );
+    this.fitVehiclesToModels();
+  }
+
+  /**
+   * A model decides how tall its car is, because the game builds the wheels
+   * itself and they have to match the ones of the model.  The height of the
+   * vehicle and of its roof are adjusted, so the collision hull and the
+   * bodywork agree with each other.
+   */
+  private fitVehiclesToModels() {
+    for (const v of VEHICLES) {
+      if (!v.model) continue;
+      const asset = this.carAssets.get(v.model);
+      if (!asset) continue;
+      const fit = fitModel(asset, {
+        length: v.length,
+        width: v.width,
+        floor: v.profile.floor,
+        wheelRadius: v.wheels[0]?.radius ?? asset.wheelRadius,
+      });
+      v.height = fit.height;
+      v.profile.roof = Math.max(v.profile.belt + 0.22, fit.height);
+    }
+  }
+
+  /** The imported model of a vehicle, if it has one. */
+  private carAsset(def: VehicleDef): CarAsset | undefined {
+    if (!def.model) return undefined;
+    return this.carAssets.get(def.model);
+  }
+
   private vehicleSetup(vehicleId: string): { def: VehicleDef; setup: GarageSetup } {
     const base = getVehicle(vehicleId);
     const setup = this.garageStore.get(vehicleId, base);
@@ -407,7 +466,10 @@ class Game {
     const spawn = this.world.spawn;
     this.physics.addVehicle(def, PLAYER_ID, true, spawn.position, spawn.heading);
 
-    const model = buildCarModel(def, this.materials, { mobile: isTouchDevice() });
+    const model = buildCarModel(def, cloneMaterials(this.materials), {
+      mobile: isTouchDevice(),
+      asset: this.carAsset(def),
+    });
     model.group.position.set(spawn.position[0], spawn.position[1], spawn.position[2]);
     this.renderer.scene.add(model.group);
     this.playerModel = model;
@@ -453,7 +515,11 @@ class Game {
       const id = `traffic-${i}`;
       const pos: [number, number, number] = [p[0], p[1] + 0.8, p[2]];
       this.physics.addVehicle(def, id, false, pos, heading, i % roads.length);
-      const model = buildCarModel(def, this.materials, { mobile: true, kerb: 0 });
+      const model = buildCarModel(def, cloneMaterials(this.materials), {
+        mobile: true,
+        kerb: 0,
+        asset: this.carAsset(def),
+      });
       model.group.position.set(pos[0], pos[1], pos[2]);
       this.renderer.scene.add(model.group);
       this.trafficModels.set(id, model);
@@ -681,38 +747,61 @@ class Game {
     const pos = { x: ev.position[0], y: ev.position[1], z: ev.position[2] };
     if (ev.kind === 'impact') {
       const e = ev.energy;
+      const severity = impactStrength(e);
       this.audio.crash(e, pos);
-      this.cameraRig.addShake(Math.min(1, e / 26000));
+      // a hard hit shakes the camera much more than a light one
+      this.cameraRig.addShake(0.12 + severity * 1.05);
       if (ev.vehicleId === PLAYER_ID) {
         this.crashCount++;
         this.hud.notify(`Impact — ${Math.round(ev.speed * 3.6)} km/h`, 'bad');
-        this.input.gamepadVibration(180, 0.8, 0.5);
-        this.input.vibrate(60);
-        // particle burst
-        const n = Math.round(clamp(e / 9000, 3, 26));
+        this.input.gamepadVibration(120 + severity * 140, 0.45 + severity * 0.5, 0.6);
+        this.input.vibrate(40 + severity * 60);
+        const at = new THREE.Vector3(pos.x, pos.y, pos.z);
+        // the sparks and the debris fly away from the surface that was hit
+        const n = ev.normal;
+        const bounce = new THREE.Vector3(n[0], Math.abs(n[1]) * 0.35 + 0.25, n[2])
+          .normalize()
+          .multiplyScalar(3.4 + severity * 5.5);
+        const n2 = Math.round(clamp(e / 7000, 2, 30));
+        if (e > 2600) {
+          this.particles.spawn('spark', at, bounce, n2, {
+            size: 0.14,
+            spread: 3.4 + severity * 4,
+            life: 0.55 + severity * 0.5,
+          });
+        }
+        // the paint and the plastic come off
+        this.particles.spawn('debris', at, bounce.clone().multiplyScalar(0.45), Math.round(n2 * 0.6), {
+          size: 0.2,
+          spread: 2.6 + severity * 2,
+          life: 1.9,
+        });
+        // a cloud of dust hangs over the impact
         this.particles.spawn(
-          'spark',
-          new THREE.Vector3(pos.x, pos.y, pos.z),
-          new THREE.Vector3(0, 2, 0),
-          n,
-          { size: 0.16, spread: 5.5, life: 0.7 },
+          'smoke',
+          at,
+          new THREE.Vector3(bounce.x * 0.2, 1.1 + severity, bounce.z * 0.2),
+          Math.round(3 + severity * 8),
+          { size: 0.5 + severity * 0.7, spread: 1.4, life: 1.5 + severity },
         );
-        this.particles.spawn(
-          'debris',
-          new THREE.Vector3(pos.x, pos.y, pos.z),
-          new THREE.Vector3(0, 1.4, 0),
-          Math.round(n * 0.7),
-          { size: 0.22, spread: 3.2, life: 1.8 },
-        );
-        if (e > 18000) {
+        if (e > GLASS_IMPACT_ENERGY) {
+          // the screen and the side glass shatter
           this.audio.glassBreak(pos);
           this.particles.spawn(
             'glass',
-            new THREE.Vector3(pos.x, pos.y, pos.z),
-            new THREE.Vector3(0, 1.8, 0),
-            Math.round(n * 0.8),
-            { size: 0.12, spread: 4.5, life: 1.5 },
+            at,
+            new THREE.Vector3(bounce.x * 0.5, 2.2, bounce.z * 0.5),
+            Math.round(n2 * 0.9),
+            { size: 0.11, spread: 4.2, life: 1.6 },
           );
+        }
+        if (e > FIRE_IMPACT_ENERGY) {
+          // a really bad hit starts a fire
+          this.particles.spawn('fire', at, new THREE.Vector3(0, 2.4, 0), 4, {
+            size: 0.5,
+            spread: 1.2,
+            life: 0.9,
+          });
         }
       }
     } else if (ev.kind === 'detach') {
@@ -1134,6 +1223,9 @@ class Game {
       position: player ? [...player.position] : [0, 0, 0],
       groundOffset: player?.groundOffset ?? 0,
       wheels,
+      // the panels that came off the car and the ones the renderer shows
+      detached: player ? player.detached.map((d) => d.part) : [],
+      loosePanels: this.playerModel?.wrecks.size ?? 0,
     };
   }
 

@@ -7,6 +7,7 @@
  * is what makes panels crumple, hoods fold and parts tear away.
  */
 import { clamp, clamp01, lerp } from '../core/math';
+import { PANEL_DETACH_DAMAGE, impactSeverity } from '../game/crash';
 import { SURFACES, Terrain, type SurfaceType } from '../world/terrain';
 import { buildSoftBody, type SoftBodyDef } from '../vehicles/softbody';
 import { axleHeight, bodyGroundOffset } from '../vehicles/frame';
@@ -212,6 +213,11 @@ export class Vehicle {
     chassis: 0,
   };
   partDamage: Record<string, number> = {};
+  /**
+   * the damage of the individual panels.  A panel that is wrecked comes off
+   * the car, so the damage has to be remembered from hit to hit.
+   */
+  panelDamage: Record<string, number> = {};
   detached: DetachedBody[] = [];
 
   fuel = 1;
@@ -723,8 +729,21 @@ export class Solver {
         // the damper only reacts to motion that is already established, so a
         // wheel that has just touched down does not get a damping spike
         const vel = wasGrounded ? (compression - w.lastCompression) / Math.max(dt, 1e-5) : 0;
-        const dampCoef = w.def.damping;
+        // a damper is stiffer when the wheel stretches back than when it
+        // is pushed up, so the car settles instead of bouncing
+        const dampCoef = vel > 0 ? w.def.damping * 0.76 : w.def.damping * 1.34;
         susForce = w.def.stiffness * compression + dampCoef * vel;
+        // the spring gets stiffer towards the end of its travel and the
+        // bump stop takes the rest
+        const travel = rest;
+        if (compression > travel * 0.68) {
+          const over = (compression - travel * 0.68) / (travel * 0.32);
+          susForce += w.def.stiffness * travel * 0.5 * over * over;
+        }
+        if (compression > travel) {
+          const over = compression - travel;
+          susForce += w.def.stiffness * travel * 7 * over;
+        }
         susForce = clamp(susForce, 0, v.mass * 26);
         // apply along the contact normal
         fx += nx * susForce;
@@ -1031,14 +1050,12 @@ export class Solver {
     const damageFactor = clamp(1 - v.damage.engine * 0.72, 0.05, 1);
     const heatFactor = clamp(1 - Math.max(0, v.temperature - 0.72) * 1.6, 0.25, 1);
     const curve = sampleTorqueCurve(def.engine, dtState.rpm);
-    let torque = curve * def.engine.torque * control.throttle * damageFactor * heatFactor;
+    let torque = curve * def.engine.torque * damageFactor * heatFactor;
     torque *= 1 + boost * 0.85;
     // misfire: rough running when the engine is badly damaged
     if (v.damage.engine > 0.45 && Math.random() < v.damage.engine * 0.08) {
       torque *= 0.25 + Math.random() * 0.5;
     }
-    dtState.engineTorque = torque;
-    dtState.outputTorque = torque * ratio * 0.92;
 
     // traction control
     let throttle = control.throttle;
@@ -1048,8 +1065,27 @@ export class Solver {
       if (maxSlip > 0.18) throttle *= clamp(1 - (maxSlip - 0.18) * 2.4, 0.15, 1);
     }
 
+    // Engine braking (overrun drag): a closed throttle lets the engine drag
+    // the drivetrain back, which is what slows the car down on a lift.  The
+    // drag is a torque at the crankshaft, so it has to be transmitted through
+    // the gearbox like any other engine torque - otherwise lifting off would
+    // do nothing at all.
+    const overrun =
+      (1 - throttle) * clamp01((dtState.rpm - def.engine.idle) / 1400) * damageFactor;
+    const dragMagnitude = overrun * def.engine.torque * 0.17;
+    // The drag always opposes the rotation of the engine, so its sign is
+    // taken from the direction the crank is turning.
+    const crankDir = Math.sign(avgOmega * ratio) || 1;
+    const engineDrag = -crankDir * dragMagnitude;
+
+    // Net crank torque: the combustion torque of the throttle minus the
+    // overrun drag of a closed throttle.
+    const crankTorque = torque * throttle + engineDrag;
+    dtState.engineTorque = crankTorque;
+    dtState.outputTorque = crankTorque * ratio * 0.92;
+
     // split torque between the axles
-    const driveTorque = torque * throttle * ratio * 0.92;
+    const driveTorque = crankTorque * ratio * 0.92;
     const split = axleSplit(def.drive, driveTorque);
 
     const front = v.wheels[0];
@@ -1348,6 +1384,14 @@ export class Solver {
   // ---------------------------------------------------------------------------
   // damage
   // ---------------------------------------------------------------------------
+  /**
+   * Applies the damage of a single impact.
+   *
+   * `localPoint` is the contact point in the soft body frame and
+   * `worldNormal` is the world space direction the impact pushes the body in
+   * (the direction the contact normal points away from the surface).  The
+   * normal is only rotated into the body frame once, inside `dentBody`.
+   */
   private applyImpact(
     v: Vehicle,
     localPoint: { x: number; y: number; z: number },
@@ -1360,7 +1404,7 @@ export class Solver {
     const def = v.def;
     const halfL = def.length * 0.5;
     const halfW = def.width * 0.5;
-    const severity = clamp01(energy / 42000);
+    const severity = impactSeverity(energy);
     const lx = localPoint.x;
     const ly = localPoint.y;
     const lz = localPoint.z;
@@ -1426,14 +1470,27 @@ export class Solver {
       add('windows', severity * 0.45);
     }
 
-    // deform the body: push the nodes inwards around the impact
-    const dentDepth = Math.min(0.42, severity * 0.38 + Math.min(0.12, energy / 900000));
+    // deform the body: push the nodes inwards around the impact.  A hard
+    // hit folds the panel over, a light one only leaves a dent.
+    const dentDepth = Math.min(0.62, severity * 0.52 + Math.min(0.16, energy / 700000));
     this.dentBody(v, localPoint, worldNormal, dentDepth);
 
+    // the panel that was hit takes the damage, and a panel that is wrecked
+    // comes off the car
+    const panel = this.panelAt(v, localPoint);
+    if (panel) {
+      const worn = clamp01((v.panelDamage[panel] ?? 0) + severity);
+      v.panelDamage[panel] = worn;
+      if (worn >= PANEL_DETACH_DAMAGE) this.detachPart(v, panel);
+    }
+
+    // the event carries world space data, so the contact point has to be
+    // transformed back out of the soft body frame
+    const worldPoint = this.localToWorld(v, localPoint.x, localPoint.y, localPoint.z);
     this.events.push({
       kind: 'impact',
       vehicleId: v.id,
-      position: [v.px + localPoint.x, v.py + localPoint.y, v.pz + localPoint.z],
+      position: [worldPoint.x, worldPoint.y, worldPoint.z],
       normal: [worldNormal.x, worldNormal.y, worldNormal.z],
       energy,
       speed,
@@ -1454,7 +1511,10 @@ export class Solver {
     nLocal.x /= len;
     nLocal.y /= len;
     nLocal.z /= len;
-    const radius = 0.55 + depth * 1.4;
+    // A real crumple has two parts: a sharp dent where the car hit
+    // something and a wider, softer one that caves the whole panel in.
+    const radius = 0.5 + depth * 1.3;
+    const crumpleRadius = radius + 1.15;
     const nodes = v.soft.nodes;
     let touched = false;
     for (let i = 0; i < v.nodeCount; i++) {
@@ -1463,16 +1523,28 @@ export class Solver {
       const dy = n.y - localPoint.y;
       const dz = n.z - localPoint.z;
       const d = Math.hypot(dx, dy, dz);
-      if (d > radius) continue;
-      const w = 1 - d / radius;
-      const falloff = w * w;
-      v.plasticX[i] += nLocal.x * depth * falloff;
-      v.plasticY[i] += nLocal.y * depth * falloff;
-      v.plasticZ[i] += nLocal.z * depth * falloff;
-      // elastic jiggle
-      v.defVelX[i] += nLocal.x * depth * 6 * falloff;
-      v.defVelY[i] += nLocal.y * depth * 6 * falloff;
-      v.defVelZ[i] += nLocal.z * depth * 6 * falloff;
+      if (d > crumpleRadius) continue;
+      // the dent itself
+      let falloff = 0;
+      if (d <= radius) {
+        const w = 1 - d / radius;
+        falloff = w * w;
+      }
+      // the panel around it caves in as well, but much less
+      let crumple = 0;
+      if (d > radius) {
+        const w = 1 - (d - radius) / (crumpleRadius - radius);
+        crumple = w * w * 0.34;
+      }
+      const amount = depth * (falloff + crumple);
+      if (amount < 1e-4) continue;
+      v.plasticX[i] += nLocal.x * amount;
+      v.plasticY[i] += nLocal.y * amount;
+      v.plasticZ[i] += nLocal.z * amount;
+      // a little elastic jiggle, so the panel shakes after the hit
+      v.defVelX[i] += nLocal.x * depth * 3.4 * falloff;
+      v.defVelY[i] += nLocal.y * depth * 3.4 * falloff;
+      v.defVelZ[i] += nLocal.z * depth * 3.4 * falloff;
       touched = true;
     }
     if (touched) this.updateBeamRest(v);
@@ -1495,12 +1567,42 @@ export class Solver {
     }
   }
 
+  /**
+   * The panel of the body a point belongs to.
+   *
+   * The lattice knows which panel every node belongs to, so the panel of a
+   * contact is the one with the closest node.  Only the panels that can tear
+   * off are of interest here.
+   */
+  private panelAt(v: Vehicle, local: { x: number; y: number; z: number }): string | undefined {
+    let best: string | undefined;
+    let bestDist = Infinity;
+    for (const id of Object.keys(v.soft.parts)) {
+      const group = v.soft.parts[id];
+      if (!group.detachable) continue;
+      for (const i of group.nodes) {
+        const dx = v.localX[i] - local.x;
+        const dy = v.localY[i] - local.y;
+        const dz = v.localZ[i] - local.z;
+        const d = dx * dx + dy * dy + dz * dz;
+        if (d < bestDist) {
+          bestDist = d;
+          best = id;
+        }
+      }
+    }
+    // the contact has to be on the panel, not somewhere near it
+    return bestDist < 1.6 * 1.6 ? best : undefined;
+  }
+
   detachPart(v: Vehicle, partId: string) {
     const group = v.soft.parts[partId];
     if (!group || !group.detachable) return;
     if (v.detached.some((d) => d.part === partId)) return;
 
-    // world position of the part centroid
+    // world position of the part centroid.  The lattice is ground
+    // referenced, so the body offset has to be subtracted along the body up
+    // axis before the coordinates are rotated into world space.
     let cx = 0;
     let cy = 0;
     let cz = 0;
@@ -1513,9 +1615,10 @@ export class Solver {
     cx /= n;
     cy /= n;
     cz /= n;
-    const wx = v.px + v.rightX * cz + v.upX * cy + v.forwardX * cx;
-    const wy = v.py + v.rightY * cz + v.upY * cy + v.forwardY * cx;
-    const wz = v.pz + v.rightZ * cz + v.upZ * cy + v.forwardZ * cx;
+    const off = v.groundOffset;
+    const wx = v.px + v.rightX * cz + v.upX * (cy - off) + v.forwardX * cx;
+    const wy = v.py + v.rightY * cz + v.upY * (cy - off) + v.forwardY * cx;
+    const wz = v.pz + v.rightZ * cz + v.upZ * (cy - off) + v.forwardZ * cx;
 
     // remove every beam touching this part
     const beams = v.soft.beams;
@@ -1658,10 +1761,14 @@ export class Solver {
     }
     const cw = Math.cos(ry);
     const sw = Math.sin(ry);
+    // local -> world is R_y(ry), the same rotation the renderer applies, so
+    // the contact normal points out of the collider the way the visible box
+    // faces.  Using R_y(-ry) here would mirror the normal of every rotated
+    // collider and push the car the wrong way.
     return {
-      nx: nlx * cw - nlz * sw,
+      nx: nlx * cw + nlz * sw,
       ny: nly,
-      nz: nlx * sw + nlz * cw,
+      nz: -nlx * sw + nlz * cw,
       pen,
       restitution: c.restitution ?? 0.12,
     };
@@ -1736,8 +1843,9 @@ export class Solver {
     if (j > 220) {
       const local = this.worldToLocal(v, wx, wy, wz);
       const energy = 0.5 * v.mass * vn * vn;
-      const normal = this.rotateToLocal(v, nx, ny, nz);
-      this.applyImpact(v, local, normal, energy, Math.abs(vn));
+      // the normal is handed over in world space; `applyImpact` rotates it
+      // into the body frame exactly once
+      this.applyImpact(v, local, { x: nx, y: ny, z: nz }, energy, Math.abs(vn));
     }
     void dt;
   }
@@ -1851,8 +1959,11 @@ export class Solver {
       if (j > 260) {
         const la = this.worldToLocal(a, wx, wy, wz);
         const lb = this.worldToLocal(b, wx, wy, wz);
-        const na = this.rotateToLocal(a, nx, ny, nz);
-        const nb = this.rotateToLocal(b, -nx, -ny, -nz);
+        // `n` points from a towards b, so a is pushed along -n and b along
+        // +n.  The damage normal is the direction the struck surface pushes
+        // the body in, which is exactly the direction of the impulse.
+        const na = { x: -nx, y: -ny, z: -nz };
+        const nb = { x: nx, y: ny, z: nz };
         const ea = 0.5 * b.mass * vn * vn;
         const eb = 0.5 * a.mass * vn * vn;
         this.applyImpact(a, la, na, ea, Math.abs(vn), b.id);
@@ -2026,12 +2137,31 @@ export class Solver {
     };
   }
 
+  /**
+   * Converts a world point into the soft body frame.
+   *
+   * The lattice is authored against the ground plane (node `y` is the height
+   * above the ground), while the rigid body origin sits `groundOffset` above
+   * that plane.  The body offset therefore has to be added back along the
+   * body up axis, otherwise every impact is attributed to a point
+   * `groundOffset` too low and the damage lands on the wrong panel.
+   */
   worldToLocal(v: Vehicle, x: number, y: number, z: number) {
     const dx = x - v.px;
     const dy = y - v.py;
     const dz = z - v.pz;
     const l = this.rotateToLocal(v, dx, dy, dz);
+    l.y += v.groundOffset;
     return l;
+  }
+
+  /**
+   * Converts a point of the soft body frame back into world space.  This is
+   * the exact inverse of `worldToLocal`.
+   */
+  localToWorld(v: Vehicle, x: number, y: number, z: number) {
+    const w = this.rotateToWorld(v, x, y - v.groundOffset, z);
+    return { x: w.x + v.px, y: w.y + v.py, z: w.z + v.pz };
   }
 
   /**
@@ -2241,6 +2371,7 @@ export class Solver {
       chassis: 0,
     };
     v.partDamage = {};
+    v.panelDamage = {};
     v.fuel = 1;
     v.coolant = 1;
     v.oil = 1;

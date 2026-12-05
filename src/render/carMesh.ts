@@ -15,6 +15,7 @@ import type { VehicleDef, VehicleSnapshot } from '../physics/types';
 import type { WasmKernel } from '../physics/wasm';
 import { buildSoftBody, type SoftBodyDef } from '../vehicles/softbody';
 import { bodyGroundOffset } from '../vehicles/frame';
+import { SIDE_PANELS } from '../vehicles/panels';
 import {
   SECTION_POINT_COUNT,
   sectionPoints,
@@ -22,6 +23,8 @@ import {
   type Station,
 } from '../vehicles/profile';
 import { applyPaintFinish, type MaterialLibrary, type PaintFinish } from './materials';
+import { fitModel, type CarAsset } from './carAssets';
+import { partAtX, splitGeometryByPanel } from './panels';
 import { gaugeFaceTexture } from './textures';
 
 export interface DeformableMesh {
@@ -33,6 +36,12 @@ export interface DeformableMesh {
   w: Float32Array;
   vertexCount: number;
   basePositions: Float32Array;
+  /**
+   * true while the panel is loose.  A panel that has come off the car keeps
+   * the shape it had when it tore away, so the skinning is paused until it
+   * is back on the body.
+   */
+  frozen?: boolean;
   /** reusable WASM scratch buffers (allocated once) */
   scratch?: {
     src: number;
@@ -43,6 +52,35 @@ export interface DeformableMesh {
     index: number;
     indexCount: number;
   };
+}
+
+/**
+ * A panel that has come off the car.  It lives in the world of its own and
+ * is driven by the loose body the simulation keeps for it.
+ */
+export interface DetachedPanel {
+  /** the group that carries the panel in world space */
+  object: THREE.Group;
+  /** the meshes of the panel and where they came from */
+  meshes: {
+    mesh: THREE.Mesh;
+    parent: THREE.Object3D;
+    /** the transform of the mesh in the body of the car */
+    matrix: THREE.Matrix4;
+  }[];
+  /** the deformable meshes of the panel, they are frozen while it is loose */
+  deformables: DeformableMesh[];
+}
+
+/**
+ * Adds an object to a panel of the car.  A panel can be made of more than
+ * one object - a car that is built from an imported model carries the roof of
+ * the model and the roof of the profile.
+ */
+function addPart(parts: Map<string, THREE.Object3D[]>, id: string, object: THREE.Object3D) {
+  const list = parts.get(id);
+  if (list) list.push(object);
+  else parts.set(id, [object]);
 }
 
 export interface CarLights {
@@ -73,7 +111,12 @@ export interface CarModel {
   deformables: DeformableMesh[];
   lights: CarLights;
   materials: MaterialLibrary;
-  parts: Map<string, THREE.Object3D>;
+  /**
+   * the objects that make up a panel of the car.  A panel is usually a
+   * single object, but a car that is built from an imported model carries a
+   * roof of its own and the roof of the profile on top of it.
+   */
+  parts: Map<string, THREE.Object3D[]>;
   def: VehicleDef;
   soft: SoftBodyDef;
   /** WASM block holding the rest positions of the soft body lattice */
@@ -88,6 +131,12 @@ export interface CarModel {
   reverseOn: boolean;
   fogOn: boolean;
   lightbarOn: boolean;
+  /** true when the body comes from an imported model */
+  imported: boolean;
+  /** the panels that have come off, they live in the world of their own */
+  wrecks: Map<string, DetachedPanel>;
+  /** the tail lamp of an imported model, which doubles as the brake light */
+  importedTail?: THREE.MeshStandardMaterial;
   dispose(): void;
 }
 
@@ -326,10 +375,237 @@ function makeSeat(materials: MaterialLibrary): THREE.Group {
   return g;
 }
 
+/**
+ * Builds the body of a car from an imported model.
+ *
+ * The model is fitted to the size of the vehicle, so it lines up with the
+ * soft body lattice that drives the deformation and with the collision hull.
+ * Its materials are mapped onto the ones of the game, which keeps the paint
+ * colour, the glass and the lamps under the control of the player.
+ */
+function buildImportedBody(
+  def: VehicleDef,
+  materials: MaterialLibrary,
+  asset: CarAsset,
+  soft: SoftBodyDef,
+  deformables: DeformableMesh[],
+  lights: CarLights,
+  body: THREE.Group,
+  parts: Map<string, THREE.Object3D[]>,
+): { mesh: THREE.Object3D; tailLamp?: THREE.MeshStandardMaterial } {
+  const geometry = asset.geometry.clone();
+  const fit = fitModel(asset, {
+    length: def.length,
+    width: def.width,
+    floor: def.profile.floor,
+    wheelRadius: def.wheels[0]?.radius ?? asset.wheelRadius,
+  });
+  const matrix = fit.matrix;
+  geometry.applyMatrix4(matrix);
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+
+  // The cabin of the model is the part covered by the windows.  Its bounds
+  // tell the game where the dashboard and the seats have to go.  The belt
+  // line bounds are used for the length, because the windscreen leans
+  // forward and would push the dashboard out of the car.
+  let cabin: THREE.Box3 | undefined;
+  let belt: THREE.Box3 | undefined;
+  asset.groupNames.forEach((name, index) => {
+    if (!/window|glass/i.test(name)) return;
+    const box = asset.groupBounds[index];
+    const beltBox = asset.groupBeltBounds[index];
+    if (!box || box.isEmpty()) return;
+    const fitted = box.clone().applyMatrix4(matrix);
+    cabin = cabin ? cabin.union(fitted) : fitted;
+    if (beltBox && !beltBox.isEmpty()) {
+      const fittedBelt = beltBox.clone().applyMatrix4(matrix);
+      belt = belt ? belt.union(fittedBelt) : fittedBelt;
+    }
+  });
+  if (cabin && belt) {
+    // the belt line gives the length and the width of the cabin, the
+    // windows give its height
+    cabin.min.x = belt.min.x;
+    cabin.max.x = belt.max.x;
+    cabin.min.z = belt.min.z;
+    cabin.max.z = belt.max.z;
+  }
+
+  // the tyres and the insides of the wheels are replaced by the ones the
+  // game builds, so the parts of the model that belong to them are hidden
+  const hidden = new THREE.MeshBasicMaterial({ visible: false });
+
+  // The windows of a model are tinted, so the cabin reads as a dark space
+  // instead of a hole in the car.
+  const glass = materials.glass.clone();
+  glass.color.set('#2f3a45');
+  glass.transmission = 0;
+  glass.opacity = 0.82;
+  glass.roughness = 0.08;
+  glass.metalness = 0.1;
+  glass.depthWrite = true;
+
+  const groupMaterials: THREE.Material[] = [];
+  let tailLamp: THREE.MeshStandardMaterial | undefined;
+
+  asset.groupNames.forEach((name) => {
+    const key = name.toLowerCase();
+    let material: THREE.Material;
+    if (key.startsWith('paint')) {
+      material = materials.paint;
+    } else if (key === 'window' || key.startsWith('glass')) {
+      material = glass;
+    } else if (key === 'lightfront') {
+      material = materials.headlight;
+    } else if (key === 'lightback' || key === 'lightrear') {
+      // the rear lamps of a model are one part, so they carry both the tail
+      // and the brake light
+      tailLamp = materials.tail.clone();
+      material = tailLamp;
+    } else if (key === 'lightblue' || key === 'lightred') {
+      material = materials.lightbarBlue;
+    } else if (key === 'cartire' || key === 'wheelinside' || key === 'wheel') {
+      material = hidden;
+    } else if (key === 'plastic' || key === '_defaultmat') {
+      material = materials.plastic;
+    } else {
+      material = materials.plastic;
+    }
+    groupMaterials.push(material);
+  });
+
+  // The body of a model is one shell of paint, so it is cut into the panels
+  // of the car.  The windows stay a panel of their own and everything else
+  // is sorted into the panel of the profile it belongs to.
+  const beltY = belt ? belt.max.y : def.profile.belt;
+  const cabinRear = cabin ? cabin.min.x : def.profile.cabinRear;
+  const cabinFront = cabin ? cabin.max.x : def.profile.cabinFront;
+  const panelOf = (point: THREE.Vector3, materialIndex: number): string => {
+    const name = asset.groupNames[materialIndex] ?? '';
+    if (/window|glass/i.test(name)) return 'glass';
+    if (point.y > beltY && point.x > cabinRear && point.x < cabinFront) return 'roof';
+    const part = partAtX(soft.stations, point.x);
+    if (SIDE_PANELS.has(part)) return point.z >= 0 ? `${part}R` : `${part}L`;
+    return part;
+  };
+  const panels = splitGeometryByPanel(geometry, panelOf);
+
+  const shell = new THREE.Group();
+  shell.name = 'body:imported';
+  body.add(shell);
+  for (const [id, panel] of panels) {
+    const mesh = new THREE.Mesh(panel, groupMaterials);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    mesh.name = `body:${id}`;
+    // every panel gets an object of its own so that it can tear off
+    const holder = new THREE.Group();
+    holder.name = id;
+    shell.add(holder);
+    holder.add(mesh);
+
+    const binding = bindToNodes(panel, soft.nodes);
+    deformables.push({
+      mesh,
+      geometry: panel,
+      idx: binding.idx,
+      w: binding.w,
+      vertexCount: panel.getAttribute('position').count,
+      basePositions: new Float32Array(
+        (panel.getAttribute('position') as THREE.BufferAttribute).array,
+      ),
+    });
+    addPart(parts, id, holder);
+  }
+  addPart(parts, 'body', shell);
+
+  // the head light spots follow the lamps of the model
+  const halfW = def.width * 0.5;
+  const headY = def.profile.belt - 0.12;
+  const headX = def.length * 0.5 - 0.22;
+  for (const side of [-1, 1]) {
+    const spot = new THREE.SpotLight(0xfff0d0, 0, 60, 0.42, 0.45, 1.4);
+    spot.position.set(headX, headY, side * halfW * 0.6);
+    spot.target.position.set(headX + 24, -2.5, side * halfW * 1.4);
+    body.add(spot);
+    body.add(spot.target);
+    lights.headlightSpots.push(spot);
+  }
+
+  // ------------------------------------------------------------- interior ---
+  if (cabin) {
+    const inner = buildImportedInterior(materials, cabin);
+    body.add(inner);
+  }
+
+  return { mesh: shell, tailLamp };
+}
+
+/**
+ * A simple cabin for an imported model.  The windows of the model show it,
+ * so it is built from the bounds of the glass: a dark floor, a dashboard,
+ * two seats and a steering wheel.
+ */
+function buildImportedInterior(materials: MaterialLibrary, cabin: THREE.Box3): THREE.Group {
+  const group = new THREE.Group();
+  const size = new THREE.Vector3();
+  cabin.getSize(size);
+  const centre = new THREE.Vector3();
+  cabin.getCenter(centre);
+  const width = Math.max(0.6, size.z) * 0.86;
+  const length = Math.max(0.8, size.x);
+  // the cabin of a model is not very deep, so everything has to fit into it
+  const height = Math.max(0.32, size.y);
+  const base = cabin.min.y;
+
+  const floor = new THREE.Mesh(
+    new THREE.BoxGeometry(length * 0.96, 0.06, width),
+    materials.interior,
+  );
+  floor.position.set(centre.x, base - 0.03, centre.z);
+  group.add(floor);
+
+  // the dashboard sits at the front of the cabin
+  const dash = new THREE.Mesh(
+    roundedBox(Math.min(0.42, length * 0.24), height * 0.42, width * 0.9, 0.05),
+    materials.interior,
+  );
+  dash.position.set(cabin.max.x - Math.min(0.2, length * 0.12), base + height * 0.16, centre.z);
+  dash.rotation.z = 0.14;
+  group.add(dash);
+
+  const wheelRim = new THREE.Mesh(
+    new THREE.TorusGeometry(Math.min(0.13, height * 0.22), 0.016, 8, 18),
+    materials.interior,
+  );
+  wheelRim.position.set(
+    cabin.max.x - Math.min(0.34, length * 0.2),
+    base + height * 0.18,
+    -width * 0.2,
+  );
+  wheelRim.rotation.y = Math.PI / 2;
+  wheelRim.rotation.x = 1.1;
+  group.add(wheelRim);
+
+  const seatH = height * 0.26;
+  for (const side of [-1, 1]) {
+    const seat = new THREE.Mesh(roundedBox(0.4, seatH, 0.4, 0.05), materials.seat);
+    seat.position.set(centre.x - length * 0.04, base + seatH * 0.5, centre.z + side * width * 0.22);
+    group.add(seat);
+    const back = new THREE.Mesh(roundedBox(0.14, height * 0.5, 0.4, 0.05), materials.seat);
+    back.position.set(centre.x - length * 0.2, base + height * 0.3, centre.z + side * width * 0.22);
+    back.rotation.z = 0.12;
+    group.add(back);
+  }
+
+  return group;
+}
+
 export function buildCarModel(
   def: VehicleDef,
   materials: MaterialLibrary,
-  opts: { mobile?: boolean; kerb?: number } = {},
+  opts: { mobile?: boolean; kerb?: number; asset?: CarAsset } = {},
 ): CarModel {
   // `group` is the rigid body frame: it carries the position and the
   // orientation the simulation reports.  `body` holds the meshes, which are
@@ -341,7 +617,9 @@ export function buildCarModel(
   group.add(body);
   const soft = buildSoftBody(def);
   const deformables: DeformableMesh[] = [];
-  const parts = new Map<string, THREE.Object3D>();
+  const parts = new Map<string, THREE.Object3D[]>();
+  // the panels that have come off the car, they live in the world of their own
+  const wrecks = new Map<string, DetachedPanel>();
   const lights: CarLights = {
     head: [],
     tail: [],
@@ -364,6 +642,26 @@ export function buildCarModel(
   const bodyParts = stations;
   const bodySections = sections;
 
+  const halfL = def.length * 0.5;
+  const halfW = def.width * 0.5;
+  const deckY = def.profile.belt;
+  let importedTail: THREE.MeshStandardMaterial | undefined;
+
+  // An imported model brings its own bodywork, so the procedural shell is
+  // only built when there is no model for the vehicle.
+  if (opts.asset) {
+    const imported = buildImportedBody(
+      def,
+      materials,
+      opts.asset,
+      soft,
+      deformables,
+      lights,
+      body,
+      parts,
+    );
+    importedTail = imported.tailLamp;
+  } else {
   // ---------------------------------------------------------------- body ----
   const segs = segmentStations(bodyParts);
   for (const seg of segs) {
@@ -376,31 +674,42 @@ export function buildCarModel(
       seg.to === bodyParts.length - 1,
     );
     if (!geo) continue;
-    const mesh = new THREE.Mesh(geo, materials.paint);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    mesh.name = `body:${seg.part}`;
-    body.add(mesh);
-    const binding = bindToNodes(geo, soft.nodes);
-    deformables.push({
-      mesh,
-      geometry: geo,
-      idx: binding.idx,
-      w: binding.w,
-      vertexCount: geo.getAttribute('position').count,
-      basePositions: new Float32Array((geo.getAttribute('position') as THREE.BufferAttribute).array),
-    });
-    // side specific panels get their own object so they can tear off
-    const partId = seg.part;
-    if (partId !== 'body') {
-      if (!parts.has(partId)) {
-        const holder = new THREE.Group();
-        holder.name = partId;
-        body.add(holder);
-        parts.set(partId, holder);
+    // The doors, the wings and the rear quarters come in pairs, so they are
+    // split into the panel of the left and the panel of the right side.
+    // Everything else is one piece of bodywork across the whole car.
+    const pieces = SIDE_PANELS.has(seg.part)
+      ? splitGeometryByPanel(geo, (centre) =>
+          centre.z >= 0 ? `${seg.part}R` : `${seg.part}L`,
+        )
+      : new Map<string, THREE.BufferGeometry>([[seg.part, geo]]);
+    for (const [partId, piece] of pieces) {
+      const mesh = new THREE.Mesh(piece, materials.paint);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.name = `body:${partId}`;
+      body.add(mesh);
+      const binding = bindToNodes(piece, soft.nodes);
+      deformables.push({
+        mesh,
+        geometry: piece,
+        idx: binding.idx,
+        w: binding.w,
+        vertexCount: piece.getAttribute('position').count,
+        basePositions: new Float32Array(
+          (piece.getAttribute('position') as THREE.BufferAttribute).array,
+        ),
+      });
+      // every panel gets its own object so that it can tear off
+      if (partId !== 'body') {
+        let holder = parts.get(partId)?.[0];
+        if (!holder) {
+          holder = new THREE.Group();
+          holder.name = partId;
+          body.add(holder);
+          addPart(parts, partId, holder);
+        }
+        holder.add(mesh);
       }
-      const holder = parts.get(partId)!;
-      holder.add(mesh);
     }
   }
 
@@ -477,8 +786,8 @@ export function buildCarModel(
       roofMesh.castShadow = true;
       roofMesh.name = 'roof';
       body.add(roofMesh);
-      parts.set('glass', glassMesh);
-      parts.set('roof', roofMesh);
+      addPart(parts, 'glass', glassMesh);
+      addPart(parts, 'roof', roofMesh);
 
       const glassBinding = bindToNodes(glassGeo, soft.nodes);
       deformables.push({
@@ -502,10 +811,6 @@ export function buildCarModel(
   }
 
   // ---------------------------------------------------------------- trim ----
-  const halfL = def.length * 0.5;
-  const halfW = def.width * 0.5;
-  const deckY = def.profile.belt;
-
   // The bumpers have to line up with the lofted body: the profile narrows
   // towards the nose and the tail, so a bumper sized from `def.width` would
   // stick out past the bodywork like a beam.  Derive the width and the
@@ -532,7 +837,7 @@ export function buildCarModel(
   bumperF.position.set(frontStation.x - 0.13, frontStation.yb + 0.13, 0);
   bumperF.castShadow = true;
   body.add(bumperF);
-  parts.set('bumperF', bumperF);
+  addPart(parts, 'bumperF', bumperF);
 
   const bumperR = new THREE.Mesh(
     roundedBox(0.26, 0.26, tailHalf * 2, 0.08),
@@ -541,7 +846,7 @@ export function buildCarModel(
   bumperR.position.set(rearStation.x + 0.13, rearStation.yb + 0.13, 0);
   bumperR.castShadow = true;
   body.add(bumperR);
-  parts.set('bumperR', bumperR);
+  addPart(parts, 'bumperR', bumperR);
 
   // side skirts
   const skirt = new THREE.Mesh(
@@ -566,7 +871,7 @@ export function buildCarModel(
     mirror.position.set(def.profile.cabinFront - 0.15, deckY + 0.12, side * (halfW * 1.06));
     mirror.castShadow = true;
     body.add(mirror);
-    parts.set(side < 0 ? 'mirrorL' : 'mirrorR', mirror);
+    addPart(parts, side < 0 ? 'mirrorL' : 'mirrorR', mirror);
   }
 
   // exhaust
@@ -577,7 +882,7 @@ export function buildCarModel(
   exhaust.rotation.z = Math.PI / 2;
   exhaust.position.set(-halfL + 0.02, def.profile.floor + 0.04, halfW * 0.42);
   body.add(exhaust);
-  parts.set('exhaust', exhaust);
+  addPart(parts, 'exhaust', exhaust);
 
   // spoiler
   const spoiler = new THREE.Group();
@@ -598,7 +903,7 @@ export function buildCarModel(
     }
   }
   body.add(spoiler);
-  parts.set('spoiler', spoiler);
+  addPart(parts, 'spoiler', spoiler);
 
   // ---------------------------------------------------------------- lights --
   const headY = deckY - 0.12;
@@ -674,10 +979,12 @@ export function buildCarModel(
     }
     bar.position.set(def.profile.cabinFront - 0.5, def.profile.roof + 0.07, 0);
     body.add(bar);
-    parts.set('lightbar', bar);
+    addPart(parts, 'lightbar', bar);
   }
+  } // end of the procedural body
 
   // ------------------------------------------------------------- interior ---
+  if (!opts.asset) {
   const interior = new THREE.Group();
   const floor = new THREE.Mesh(
     new THREE.BoxGeometry(def.length * 0.5, 0.05, def.width * 0.78),
@@ -719,7 +1026,7 @@ export function buildCarModel(
     spoke.translateY(0.07);
     interior.add(spoke);
   }
-  parts.set('steeringWheel', wheelRim);
+  addPart(parts, 'steeringWheel', wheelRim);
 
   const seatL = makeSeat(materials);
   seatL.position.set(def.profile.cabinFront - 1.15, def.profile.floor + 0.1, -0.34);
@@ -727,7 +1034,7 @@ export function buildCarModel(
   const seatR = makeSeat(materials);
   seatR.position.set(def.profile.cabinFront - 1.15, def.profile.floor + 0.1, 0.34);
   interior.add(seatR);
-  parts.set('seats', seatL);
+  addPart(parts, 'seats', seatL);
 
   const console3 = new THREE.Mesh(
     roundedBox(0.7, 0.16, 0.24, 0.05),
@@ -736,7 +1043,8 @@ export function buildCarModel(
   console3.position.set(def.profile.cabinFront - 1.0, def.profile.floor + 0.2, 0);
   interior.add(console3);
   body.add(interior);
-  parts.set('interior', interior);
+  addPart(parts, 'interior', interior);
+  }
 
   // ---------------------------------------------------------------- wheels --
   // The wheel mesh is a lathe around the local Y axis, which is rotated onto
@@ -762,7 +1070,7 @@ export function buildCarModel(
   plate.position.set(-halfL + 0.02, def.profile.floor + 0.2, 0);
   plate.rotation.y = -Math.PI / 2;
   body.add(plate);
-  parts.set('plate', plate);
+  addPart(parts, 'plate', plate);
 
   const model: CarModel = {
     group,
@@ -783,11 +1091,24 @@ export function buildCarModel(
     reverseOn: false,
     fogOn: false,
     lightbarOn: false,
+    imported: !!opts.asset,
+    importedTail,
+    wrecks,
     dispose() {
       group.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (mesh.geometry) mesh.geometry.dispose();
       });
+      // the panels that came off the car are not part of the group any
+      // more, so their geometry has to be released here
+      for (const wreck of wrecks.values()) {
+        wreck.object.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.geometry) mesh.geometry.dispose();
+        });
+        wreck.object.parent?.remove(wreck.object);
+      }
+      wrecks.clear();
     },
   };
   return model;
@@ -832,6 +1153,131 @@ export function applySnapshotToModel(
     // is negated to roll the wheel the right way.
     wheel.spin.rotation.z = -w.rotation;
   }
+
+  syncDetachedParts(model, snapshot);
+}
+
+/**
+ * Keeps the panels that have come off the car in step with the simulation.
+ *
+ * A loose panel lives in the world of its own: it is taken out of the body
+ * of the car and follows the loose body the solver keeps for it.  When the
+ * simulation drops a panel - after a repair for example - the panel is put
+ * back on the car.
+ */
+export function syncDetachedParts(model: CarModel, snapshot: VehicleSnapshot) {
+  const loose = new Set(snapshot.detached.map((d) => d.part));
+
+  // the panels that are back on the car
+  for (const [id, wreck] of [...model.wrecks]) {
+    if (loose.has(id)) continue;
+    restorePanel(model, id, wreck);
+  }
+
+  // the panels that came off
+  for (const d of snapshot.detached) {
+    let wreck = model.wrecks.get(d.part);
+    if (!wreck) {
+      const panel = detachPanel(model, d.part, snapshot);
+      if (!panel) continue;
+      wreck = panel;
+      model.wrecks.set(d.part, wreck);
+    }
+    wreck.object.position.set(d.position[0], d.position[1], d.position[2]);
+    wreck.object.quaternion.set(d.quaternion[0], d.quaternion[1], d.quaternion[2], d.quaternion[3]);
+  }
+}
+
+/**
+ * Takes a panel off the car and puts it into the world.
+ *
+ * The simulation keeps the position of the centre of the lattice of the
+ * panel, so the meshes of the panel are moved by the distance between that
+ * centre and the origin of the body of the car.  The panel then follows the
+ * loose body of the simulation.
+ */
+function detachPanel(
+  model: CarModel,
+  partId: string,
+  snapshot: VehicleSnapshot,
+): DetachedPanel | null {
+  const objects = model.parts.get(partId);
+  const group = model.soft.parts[partId];
+  if (!objects || !objects.length || !group) return null;
+
+  // the centre of the lattice of the panel is the point the simulation
+  // reports the position of
+  const anchor = new THREE.Vector3();
+  for (const i of group.nodes) {
+    anchor.x += snapshot.nodes[i * 3] ?? 0;
+    anchor.y += snapshot.nodes[i * 3 + 1] ?? 0;
+    anchor.z += snapshot.nodes[i * 3 + 2] ?? 0;
+  }
+  anchor.multiplyScalar(1 / Math.max(1, group.nodes.length));
+
+  // the world matrices have to be current, the panels are taken out of the
+  // body of the car and put back into it later on
+  model.group.updateMatrixWorld(true);
+  const bodyInverse = new THREE.Matrix4().copy(model.body.matrixWorld).invert();
+
+  const object = new THREE.Group();
+  object.name = `wreck:${partId}`;
+  const meshes: DetachedPanel['meshes'] = [];
+  const seen = new Set<THREE.Object3D>();
+  for (const part of objects) {
+    part.traverse((child) => {
+      const mesh = child as THREE.Mesh;
+      if (!mesh.isMesh || seen.has(mesh)) return;
+      seen.add(mesh);
+      const world = new THREE.Matrix4().copy(mesh.matrixWorld);
+      // the transform of the mesh in the body of the car
+      const inBody = new THREE.Matrix4().multiplyMatrices(bodyInverse, world);
+      // the panel hangs on the centre of its lattice
+      const local = new THREE.Matrix4()
+        .makeTranslation(-anchor.x, -anchor.y, -anchor.z)
+        .multiply(inBody);
+      meshes.push({
+        mesh,
+        parent: mesh.parent ?? model.body,
+        matrix: inBody.clone(),
+      });
+      setMatrix(mesh, local);
+    });
+  }
+  if (!meshes.length) return null;
+
+  for (const entry of meshes) {
+    entry.mesh.parent?.remove(entry.mesh);
+    object.add(entry.mesh);
+  }
+
+  // a loose panel keeps the shape it had when it tore away
+  const deformables = model.deformables.filter((d) => meshes.some((m) => m.mesh === d.mesh));
+  for (const d of deformables) d.frozen = true;
+
+  // the panel lives in the world, next to the car
+  const scene = model.group.parent;
+  if (scene) scene.add(object);
+
+  return { object, meshes, deformables };
+}
+
+/** Puts a panel that came off the car back onto the body. */
+function restorePanel(model: CarModel, partId: string, wreck: DetachedPanel) {
+  for (const entry of wreck.meshes) {
+    setMatrix(entry.mesh, entry.matrix);
+    entry.parent.add(entry.mesh);
+  }
+  for (const d of wreck.deformables) d.frozen = false;
+  wreck.object.parent?.remove(wreck.object);
+  wreck.object.clear();
+  model.wrecks.delete(partId);
+}
+
+/** Writes a matrix into an object. */
+function setMatrix(object: THREE.Object3D, matrix: THREE.Matrix4) {
+  matrix.decompose(object.position, object.quaternion, object.scale);
+  object.updateMatrix();
 }
 
 /**
@@ -871,6 +1317,9 @@ export function updateCarModel(
   }
 
   for (const d of model.deformables) {
+    // a panel that has come off the car keeps the shape it had when it
+    // tore away
+    if (d.frozen) continue;
     const posAttr = d.geometry.getAttribute('position') as THREE.BufferAttribute;
     const nrmAttr = d.geometry.getAttribute('normal') as THREE.BufferAttribute;
     const count = d.vertexCount;
@@ -963,6 +1412,15 @@ export function updateCarLights(model: CarModel, snapshot: VehicleSnapshot, time
   const barOn = model.lightbarOn ? 1 : 0.15;
   m.lightbarRed.emissiveIntensity = barOn * (blink ? 3 : 1.2);
   m.lightbarBlue.emissiveIntensity = barOn * (blink ? 1.2 : 3);
+  if (model.importedTail) {
+    // the rear lamps of an imported model are one part, so they brighten
+    // with the brake light
+    model.importedTail.emissiveIntensity = model.brakeOn
+      ? 3.2
+      : model.lightsOn
+        ? 0.9
+        : 0.14;
+  }
   for (const spot of model.lights.headlightSpots) {
     spot.intensity = model.lightsOn ? (model.highBeam ? 6 : 3.4) : 0;
   }

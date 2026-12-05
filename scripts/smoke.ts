@@ -18,6 +18,7 @@ import { applySetup, defaultSetup } from '../src/vehicles/garage';
 import { createDriftState, updateDrift } from '../src/game/drift';
 import * as THREE from 'three';
 import { applySnapshotToModel, buildCarModel } from '../src/render/carMesh';
+import { parseCarAsset } from '../src/render/carAssets';
 import { createMaterials } from '../src/render/materials';
 import { installDomShim } from './dom-shim';
 
@@ -260,6 +261,31 @@ async function main() {
   );
   check('damage stays inside 0..1', Object.values(dmg).every((v) => v >= 0 && v <= 1));
 
+  // ---- engine braking ------------------------------------------------------
+  // Lifting off the throttle has to slow the car down through the overrun
+  // drag of the engine.  The drag is transmitted through the gearbox, so it
+  // has to arrive at the wheels as a negative torque rather than being
+  // clamped away with the positive engine output.
+  {
+    solver.reset(vehicle, [spawn[0], spawn[1] + 1.2, spawn[2]], world.spawn.heading);
+    solver.playerControl = { ...solver.playerControl, throttle: 1, brake: 0 };
+    for (let i = 0; i < 600; i++) solver.step(1 / 120);
+    const speedUnderPower = vehicle.speed;
+    // lift off completely
+    solver.playerControl = { ...solver.playerControl, throttle: 0 };
+    for (let i = 0; i < 120; i++) solver.step(1 / 120);
+    const speedAfterLift = vehicle.speed;
+    check(
+      `engine braking slows the car on a lift (${speedUnderPower.toFixed(1)} -> ${speedAfterLift.toFixed(1)} m/s)`,
+      speedAfterLift < speedUnderPower - 0.5,
+    );
+    check(
+      'the overrun drag is reported as a negative engine torque',
+      vehicle.drivetrain.engineTorque < 0,
+      `engineTorque=${vehicle.drivetrain.engineTorque.toFixed(1)}`,
+    );
+  }
+
   // ---- prop destruction ----------------------------------------------------
   const propsBefore = solver.buildPropSnapshot().filter((p) => p.destroyed).length;
   check('prop snapshot is available', Array.isArray(solver.buildPropSnapshot()));
@@ -289,6 +315,140 @@ async function main() {
       orientationOk,
       `worst error ${worst.toExponential(2)}`,
     );
+  }
+
+  // ---- collider contact normals -------------------------------------------
+  // The renderer draws a rotated collider with THREE.js `rotation.y = ry`,
+  // so the local -> world normal has to use R_y(ry) as well.  Using the
+  // inverse rotation mirrors the normal of every rotated collider and pushes
+  // the car away from the surface it actually touched.
+  {
+    let normalOk = true;
+    let worst = 0;
+    for (const c of solver.colliders) {
+      if (c.kind !== 'box' || !c.ry) continue;
+      const ry = c.ry;
+      const cos = Math.cos(ry);
+      const sin = Math.sin(ry);
+      // a point on the collider's local +X face, just inside the surface
+      const local = { x: (c.hx ?? 1) - 0.05, y: 0, z: 0 };
+      const expectedX = local.x * cos;
+      const expectedZ = -local.x * sin;
+      const hit = (
+        solver as unknown as {
+          colliderContact(
+            c: unknown,
+            wx: number,
+            wy: number,
+            wz: number,
+            radius: number,
+          ): { nx: number; ny: number; nz: number } | null;
+        }
+      ).colliderContact(c, c.x + expectedX, c.y, c.z + expectedZ, 0.05);
+      if (!hit) continue;
+      const dot = hit.nx * expectedX + hit.nz * expectedZ;
+      const len = Math.hypot(expectedX, expectedZ) || 1;
+      worst = Math.max(worst, Math.abs(1 - dot / len));
+      if (dot / len < 0.999) normalOk = false;
+    }
+    check(
+      'rotated colliders report the normal the renderer shows',
+      normalOk,
+      `worst error ${worst.toExponential(2)}`,
+    );
+  }
+
+  // ---- body frame and ground reference ------------------------------------
+  // The soft body lattice is authored against the ground plane, so a point
+  // half a metre above the ground has to come back with a local y of half a
+  // metre.  Without the ground offset every impact would be attributed to a
+  // point that is too low and the damage would land on the wrong panel.
+  {
+    const probe = solver.addVehicle(
+      carDef,
+      'frame-check',
+      false,
+      [world.spawn.position[0], world.spawn.position[1] + 1.2, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 240; i++) solver.step(1 / 120);
+    const ground = solver.terrain.heightAt(probe.px, probe.pz);
+    const worldPoint = { x: probe.px, y: ground + 0.5, z: probe.pz };
+    const local = solver.worldToLocal(probe, worldPoint.x, worldPoint.y, worldPoint.z);
+    check(
+      'worldToLocal is referenced to the ground plane',
+      Math.abs(local.y - 0.5) < 0.05,
+      `local y ${local.y.toFixed(3)} (expected 0.500)`,
+    );
+    const back = solver.localToWorld(probe, local.x, local.y, local.z);
+    const err = Math.hypot(back.x - worldPoint.x, back.y - worldPoint.y, back.z - worldPoint.z);
+    check(
+      'localToWorld inverts worldToLocal',
+      err < 1e-3,
+      `round trip error ${err.toExponential(2)}`,
+    );
+    solver.removeVehicle('frame-check');
+  }
+
+  // ---- impact normal ------------------------------------------------------
+  // The impact normal is handed to the damage code in world space and must
+  // only be rotated into the body frame once.  Rotating it twice points the
+  // dent in the wrong direction and mis-attributes the damage.
+  {
+    const probe = solver.addVehicle(
+      carDef,
+      'impact-normal-check',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 1.2, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    const target = solver.colliders
+      .map((c) => ({ c, d: Math.hypot(c.x - world.spawn.position[0], c.z - world.spawn.position[2]) }))
+      .sort((a, b) => a.d - b.d)[0].c;
+    const toTarget = Math.hypot(target.x - world.spawn.position[0], target.z - world.spawn.position[2]);
+    const nx = (target.x - world.spawn.position[0]) / toTarget;
+    const nz = (target.z - world.spawn.position[2]) / toTarget;
+    // the solver body frame is +X forward / +Y up / +Z right
+    const heading = Math.atan2(-nz, nx);
+    solver.reset(
+      probe,
+      [target.x - nx * 14, world.spawn.position[1] + 1.5, target.z - nz * 14],
+      heading,
+    );
+    solver.playerControl = { ...solver.playerControl, throttle: 1 };
+    let hit: { normal: [number, number, number]; position: [number, number, number] } | null = null;
+    for (let i = 0; i < 600 && !hit; i++) {
+      solver.step(1 / 120);
+      for (const e of solver.events) {
+        if (e.kind === 'impact') {
+          hit = e as unknown as typeof hit;
+          break;
+        }
+      }
+    }
+    check('the frontal crash produced an impact event', !!hit);
+    if (hit) {
+      // the normal has to push the car back, so it opposes the heading
+      const dot = hit.normal[0] * probe.forwardX + hit.normal[2] * probe.forwardZ;
+      check(
+        'the impact normal pushes the car away from the surface',
+        dot < 0,
+        `dot ${dot.toFixed(3)}`,
+      );
+      // the reported position is world space and has to sit on the car
+      const dist = Math.hypot(
+        hit.position[0] - probe.px,
+        hit.position[1] - probe.py,
+        hit.position[2] - probe.pz,
+      );
+      check(
+        'the impact position is reported in world space',
+        dist < 4,
+        `${dist.toFixed(2)} m from the body origin`,
+      );
+    }
+    solver.playerControl = { ...solver.playerControl, throttle: 0 };
+    solver.removeVehicle('impact-normal-check');
   }
 
   // ---- guard rails ---------------------------------------------------------
@@ -510,6 +670,212 @@ async function main() {
       'the skinning survives a growing allocation',
       after > before && growWorst < 1e-4,
       `memory ${before} -> ${after} B, worst deviation ${growWorst.toExponential(2)} m`,
+    );
+  }
+
+  // ------------------------------------------------------- detached panels
+  console.log('\ndetached panels');
+  {
+    installDomShim();
+    const scene = new THREE.Scene();
+    const model = buildCarModel(carDef, createMaterials(), {});
+    scene.add(model.group);
+
+    // the panels of the car are named after the panels of the simulation
+    const panelIds = [...model.parts.keys()];
+    check(
+      'the car has a panel for every detachable part',
+      ['hood', 'trunk', 'doorL', 'doorR', 'fenderL', 'fenderR', 'quarterL', 'quarterR', 'roof'].every(
+        (id) => panelIds.includes(id),
+      ),
+      panelIds.join(', '),
+    );
+
+    // the panels that come in pairs are split into the two sides
+    const doorL = model.parts.get('doorL')?.[0];
+    const doorR = model.parts.get('doorR')?.[0];
+    check(
+      'the doors are two different panels',
+      !!doorL && !!doorR && doorL !== doorR,
+      `${doorL?.name} / ${doorR?.name}`,
+    );
+
+    // tear a door off and let the panel fall for a moment
+    const panelSolver = new Solver(kernel);
+    panelSolver.setWorld(world);
+    const panelVehicle = panelSolver.addVehicle(
+      carDef,
+      'panels',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 0.4, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 120; i++) panelSolver.step(1 / 120);
+    const block = kernel.alloc(model.soft.nodes.length * 3 * 4);
+    applySnapshotToModel(model, panelSolver.buildSnapshot()[0], kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    const doorBefore = model.parts.get('doorL')![0];
+    const doorMesh = doorBefore.children[0] as THREE.Mesh;
+    panelSolver.detachPart(panelVehicle, 'doorL');
+    for (let i = 0; i < 30; i++) panelSolver.step(1 / 120);
+    const loose = panelSolver.buildSnapshot()[0];
+    applySnapshotToModel(model, loose, kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    const wreck = model.wrecks.get('doorL');
+    check('the torn off panel is in the world', !!wreck);
+    check(
+      'the torn off panel left the body of the car',
+      doorMesh.parent === wreck?.object,
+      `${doorMesh.parent?.name}`,
+    );
+    check(
+      'the torn off panel is not part of the car any more',
+      !model.body.getObjectById(doorMesh.id),
+    );
+    check(
+      'the torn off panel follows the simulation',
+      !!wreck &&
+        Math.abs(wreck.object.position.x - loose.detached[0].position[0]) < 1e-6 &&
+        Math.abs(wreck.object.position.y - loose.detached[0].position[1]) < 1e-6 &&
+        Math.abs(wreck.object.position.z - loose.detached[0].position[2]) < 1e-6,
+      `${wreck?.object.position.toArray().join(', ')}`,
+    );
+    check(
+      'the torn off panel keeps the shape it had',
+      model.deformables
+        .filter((d) => d.mesh === doorMesh)
+        .every((d) => d.frozen === true),
+    );
+
+    // a repair puts the panel back on the car
+    panelSolver.repair(panelVehicle);
+    const repaired = panelSolver.buildSnapshot()[0];
+    applySnapshotToModel(model, repaired, kernel, block);
+    model.group.updateMatrixWorld(true);
+    check('the repaired car has no loose panel', model.wrecks.size === 0);
+    check(
+      'the repaired car got its panel back',
+      doorMesh.parent === model.parts.get('doorL')![0],
+      `${doorMesh.parent?.name}`,
+    );
+    check(
+      'the panel of the repaired car is deformed again',
+      model.deformables
+        .filter((d) => d.mesh === doorMesh)
+        .every((d) => d.frozen !== true),
+    );
+  }
+
+  // ------------------------------------------------- detached panels (glb)
+  console.log('\ndetached panels of an imported model');
+  {
+    installDomShim();
+    const glb = readFileSync(join(process.cwd(), 'public', 'models', 'cars', 'sedan.glb'));
+    const asset = await parseCarAsset(
+      'sedan',
+      glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength),
+    );
+    const scene = new THREE.Scene();
+    const model = buildCarModel(carDef, createMaterials(), { asset });
+    scene.add(model.group);
+
+    const panelIds = [...model.parts.keys()];
+    check(
+      'the imported car is cut into the panels of the simulation',
+      ['hood', 'trunk', 'doorL', 'doorR', 'fenderL', 'fenderR', 'roof'].every((id) =>
+        panelIds.includes(id),
+      ),
+      panelIds.join(', '),
+    );
+
+    const importedSolver = new Solver(kernel);
+    importedSolver.setWorld(world);
+    const importedVehicle = importedSolver.addVehicle(
+      carDef,
+      'imported',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 0.4, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 120; i++) importedSolver.step(1 / 120);
+    const block = kernel.alloc(model.soft.nodes.length * 3 * 4);
+    applySnapshotToModel(model, importedSolver.buildSnapshot()[0], kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    importedSolver.detachPart(importedVehicle, 'hood');
+    for (let i = 0; i < 30; i++) importedSolver.step(1 / 120);
+    const loose = importedSolver.buildSnapshot()[0];
+    applySnapshotToModel(model, loose, kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    const wreck = model.wrecks.get('hood');
+    check('the imported car tears its bonnet off', !!wreck);
+    check(
+      'the bonnet of the imported car follows the simulation',
+      !!wreck &&
+        Math.abs(wreck.object.position.x - loose.detached[0].position[0]) < 1e-6 &&
+        Math.abs(wreck.object.position.y - loose.detached[0].position[1]) < 1e-6 &&
+        Math.abs(wreck.object.position.z - loose.detached[0].position[2]) < 1e-6,
+      `${wreck?.object.position.toArray().join(', ')}`,
+    );
+
+    importedSolver.repair(importedVehicle);
+    applySnapshotToModel(model, importedSolver.buildSnapshot()[0], kernel, block);
+    model.group.updateMatrixWorld(true);
+    check('the repaired imported car has no loose panel', model.wrecks.size === 0);
+  }
+
+  // ------------------------------------------------- a crash tears panels off
+  console.log('\na crash tears the panels off');
+  {
+    const crashSolver = new Solver(kernel);
+    crashSolver.setWorld(world);
+    const crashVehicle = crashSolver.addVehicle(
+      carDef,
+      'crash',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 1.2, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    // find a barrier and line the car up with it
+    const target = crashSolver.colliders
+      .map((c) => ({ c, d: Math.hypot(c.x - world.spawn.position[0], c.z - world.spawn.position[2]) }))
+      .sort((a, b) => a.d - b.d)[0].c;
+    const toTarget = Math.hypot(target.x - world.spawn.position[0], target.z - world.spawn.position[2]);
+    const nx = (target.x - world.spawn.position[0]) / toTarget;
+    const nz = (target.z - world.spawn.position[2]) / toTarget;
+    const heading = Math.atan2(-nz, nx);
+    crashSolver.reset(
+      crashVehicle,
+      [target.x - nx * 20, world.spawn.position[1] + 1.5, target.z - nz * 20],
+      heading,
+    );
+    // a fast car hits the barrier hard enough to rip the bodywork off
+    crashVehicle.vx = Math.cos(heading) * 26;
+    crashVehicle.vz = -Math.sin(heading) * 26;
+    crashSolver.playerControl = { ...crashSolver.playerControl, throttle: 1 };
+    for (let i = 0; i < 600; i++) crashSolver.step(1 / 120);
+    const crashed = crashSolver.buildSnapshot()[0];
+    check(
+      'a hard crash tears a panel off the car',
+      crashed.detached.length > 0,
+      `${crashed.detached.length} panels`,
+    );
+
+    // and the renderer shows it
+    installDomShim();
+    const scene = new THREE.Scene();
+    const model = buildCarModel(carDef, createMaterials(), {});
+    scene.add(model.group);
+    const block = kernel.alloc(model.soft.nodes.length * 3 * 4);
+    applySnapshotToModel(model, crashed, kernel, block);
+    model.group.updateMatrixWorld(true);
+    check(
+      'the renderer shows the torn off panel',
+      crashed.detached.every((d) => model.wrecks.has(d.part)),
+      [...model.wrecks.keys()].join(', '),
     );
   }
 

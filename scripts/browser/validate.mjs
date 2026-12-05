@@ -234,15 +234,20 @@ async function main() {
   // the screenshot is taken while the car is still driving down the road
   await page.screenshot({ path: join(OUT, 'gameplay.png') });
 
-  // now steer hard to make sure the car follows the wheels around
+  // now steer hard to make sure the car follows the wheels around.  The
+  // phase is long enough for the car to pick up speed on a slow spawn, so
+  // the check does not depend on how quickly the car got going.
   await page.keyboard.down('KeyW');
   await page.keyboard.down('KeyD');
-  await new Promise((r) => setTimeout(r, 2500));
+  await new Promise((r) => setTimeout(r, 4000));
   await page.keyboard.up('KeyD');
   await page.keyboard.up('KeyW');
   const steered = await readState();
   if (start && steered) {
-    const delta = steered.heading - start.heading;
+    // the heading wraps around at +/- pi, so the turn is measured the short
+    // way round
+    const raw = steered.heading - start.heading;
+    const delta = Math.atan2(Math.sin(raw), Math.cos(raw));
     check(
       'steering turns the car',
       Math.abs(delta) > 0.08,
@@ -302,6 +307,18 @@ async function main() {
   );
 
   check('the game publishes the car state', !!driven, driven ? '' : 'no telemetry');
+
+  // The panels that came off the car have to be in the world: the renderer
+  // shows exactly the panels the simulation reports as loose.
+  const loose = await readState();
+  if (loose) {
+    const same = (loose.detached ?? []).length === (loose.loosePanels ?? 0);
+    check(
+      'the renderer shows the panels that came off',
+      same,
+      `${(loose.detached ?? []).length} loose, ${loose.loosePanels ?? 0} shown`,
+    );
+  }
 
   // the camera must sit behind the car: with +X forward the camera is placed
   // opposite to the heading, so the car has to be in front of the camera

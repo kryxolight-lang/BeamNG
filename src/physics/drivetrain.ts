@@ -93,15 +93,21 @@ export function differentialSplit(
   lockStrength: number,
   inertia: number,
 ): [number, number] {
+  // The torque can be negative - engine braking drags the driven wheels back
+  // through the differential - so the limits are taken from the magnitude of
+  // the torque.  Using the signed value would flip the limits and let the
+  // coupling term drive one wheel forwards while the car is being slowed.
+  const mag = Math.abs(torque);
   if (type === 'locked') {
     // equalise the speeds strongly
     const delta = omegaLeft - omegaRight;
-    const coupling = Math.max(-torque * 1.6, Math.min(torque * 1.6, (delta * inertia) / 0.02));
+    const raw = (delta * inertia) / 0.02;
+    const coupling = Math.max(-mag * 1.6, Math.min(mag * 1.6, raw));
     return [torque * 0.5 - coupling, torque * 0.5 + coupling];
   }
   if (type === 'lsd') {
     const delta = omegaLeft - omegaRight;
-    const lock = Math.min(torque * lockStrength, Math.abs(delta) * inertia * 6);
+    const lock = Math.min(mag * lockStrength, Math.abs(delta) * inertia * 6);
     const coupling = Math.sign(delta) * lock;
     return [torque * 0.5 - coupling, torque * 0.5 + coupling];
   }

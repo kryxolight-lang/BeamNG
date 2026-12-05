@@ -5,7 +5,9 @@
  * tyre squeal, gravel, wind, crashes, glass, indicators and a simple music
  * bed.  Crashes use a positional panner so you can hear where the hit was.
  */
+import { assetUrl } from '../core/assets';
 import { clamp, clamp01, lerp } from '../core/math';
+import { impactSeverity } from '../game/crash';
 
 export interface AudioVolumes {
   master: number;
@@ -20,6 +22,8 @@ export class AudioEngine {
   private engineGain!: GainNode;
   private sfxGain!: GainNode;
   private musicGain!: GainNode;
+  /** the level of the music bed itself, the bus carries the volume slider */
+  private musicLevel!: GainNode;
   private compressor!: DynamicsCompressorNode;
 
   // engine voices
@@ -43,6 +47,15 @@ export class AudioEngine {
   private windNoise!: AudioBufferSourceNode;
   private windFilter!: BiquadFilterNode;
   private windGain!: GainNode;
+
+  // sample layers (the engine, the tyres and the impacts are recorded)
+  private engineSampleSrc: AudioBufferSourceNode | null = null;
+  private engineSampleFilter!: BiquadFilterNode;
+  private engineSampleGain!: GainNode;
+  private skidSampleSrc: AudioBufferSourceNode | null = null;
+  private skidSampleFilter!: BiquadFilterNode;
+  private skidSampleGain!: GainNode;
+  private impactBuffer: AudioBuffer | null = null;
 
   private noiseBuffer!: AudioBuffer;
   private musicTimer = 0;
@@ -74,10 +87,14 @@ export class AudioEngine {
     this.engineGain.gain.value = 0;
     this.engineGain.connect(this.master);
     this.sfxGain = ctx.createGain();
+    this.sfxGain.gain.value = this.volumes.sfx;
     this.sfxGain.connect(this.master);
     this.musicGain = ctx.createGain();
-    this.musicGain.gain.value = 0;
+    this.musicGain.gain.value = this.volumes.music;
     this.musicGain.connect(this.master);
+    this.musicLevel = ctx.createGain();
+    this.musicLevel.gain.value = 0;
+    this.musicLevel.connect(this.musicGain);
 
     this.noiseBuffer = this.makeNoise(2);
 
@@ -160,6 +177,24 @@ export class AudioEngine {
     this.windGain.gain.value = 0;
     this.windNoise.connect(this.windFilter).connect(this.windGain).connect(this.sfxGain);
 
+    // ---- sample layers ----
+    this.engineSampleFilter = ctx.createBiquadFilter();
+    this.engineSampleFilter.type = 'lowpass';
+    this.engineSampleFilter.frequency.value = 900;
+    this.engineSampleGain = ctx.createGain();
+    this.engineSampleGain.gain.value = 0;
+    this.engineSampleFilter.connect(this.engineSampleGain).connect(this.engineGain);
+
+    this.skidSampleFilter = ctx.createBiquadFilter();
+    this.skidSampleFilter.type = 'bandpass';
+    this.skidSampleFilter.frequency.value = 1600;
+    this.skidSampleFilter.Q.value = 0.9;
+    this.skidSampleGain = ctx.createGain();
+    this.skidSampleGain.gain.value = 0;
+    this.skidSampleFilter.connect(this.skidSampleGain).connect(this.sfxGain);
+
+    void this.loadSamples();
+
     try {
       this.osc1.start();
       this.osc2.start();
@@ -176,6 +211,49 @@ export class AudioEngine {
   }
 
   private engineNoiseFilter!: BiquadFilterNode;
+
+  /**
+   * Loads the recorded engine, tyre and impact sounds.  They are mixed
+   * under the synthesised voices, so the engine keeps its shape but gains
+   * the texture of a real recording.
+   */
+  private async loadSamples() {
+    if (!this.ctx) return;
+    const ctx = this.ctx;
+    const load = async (name: string): Promise<AudioBuffer | null> => {
+      try {
+        const res = await fetch(assetUrl(`audio/${name}`));
+        if (!res.ok) return null;
+        const raw = await res.arrayBuffer();
+        return await ctx.decodeAudioData(raw);
+      } catch {
+        return null;
+      }
+    };
+    const [engine, skid, impact] = await Promise.all([
+      load('engine.ogg'),
+      load('skid.ogg'),
+      load('impact.ogg'),
+    ]);
+    if (!this.ctx) return;
+    if (engine) {
+      const src = ctx.createBufferSource();
+      src.buffer = engine;
+      src.loop = true;
+      src.connect(this.engineSampleFilter);
+      src.start();
+      this.engineSampleSrc = src;
+    }
+    if (skid) {
+      const src = ctx.createBufferSource();
+      src.buffer = skid;
+      src.loop = true;
+      src.connect(this.skidSampleFilter);
+      src.start();
+      this.skidSampleSrc = src;
+    }
+    this.impactBuffer = impact;
+  }
 
   private makeNoise(seconds: number): AudioBuffer {
     const ctx = this.ctx!;
@@ -194,8 +272,12 @@ export class AudioEngine {
   setVolumes(v: Partial<AudioVolumes>) {
     this.volumes = { ...this.volumes, ...v };
     if (!this.ctx) return;
+    // The master bus carries the overall level, the sfx and music buses
+    // carry their own sliders.  The engine volume is applied to the engine
+    // voices themselves, because their gain is driven by the revs.
     this.master.gain.value = this.volumes.master;
-    this.engineGain.gain.value = this.engineGain.gain.value; // keep
+    this.sfxGain.gain.value = this.volumes.sfx;
+    this.musicGain.gain.value = this.volumes.music;
   }
 
   /**
@@ -237,6 +319,22 @@ export class AudioEngine {
     this.engineGain.gain.setTargetAtTime(vol * this.volumes.engine, now, 0.05);
     this.engineNoiseGain.gain.setTargetAtTime(running ? 0.06 + load * 0.1 : 0, now, 0.08);
 
+    // the recorded engine follows the revs, it only carries the texture
+    if (this.engineSampleSrc) {
+      const rate = clamp(0.55 + (rpm / 3000) * 1.35, 0.5, 2.4);
+      this.engineSampleSrc.playbackRate.setTargetAtTime(rate, now, 0.07);
+      this.engineSampleFilter.frequency.setTargetAtTime(
+        lerp(500, 2600, clamp01(rpm / 7000)) * (0.7 + load * 0.5),
+        now,
+        0.09,
+      );
+      this.engineSampleGain.gain.setTargetAtTime(
+        running ? (0.05 + load * 0.1 + clamp01(rpm / 8000) * 0.05) : 0,
+        now,
+        0.07,
+      );
+    }
+
     // turbo whine
     this.turboOsc.frequency.setTargetAtTime(2200 + boost * 5200, now, 0.12);
     this.turboGain.gain.setTargetAtTime(running ? boost * 0.055 : 0, now, 0.15);
@@ -254,16 +352,23 @@ export class AudioEngine {
     const now = this.ctx.currentTime;
     const squeal = clamp01(slip) * clamp01(speed / 12);
     this.tyreFilter.frequency.setTargetAtTime(900 + squeal * 1500, now, 0.05);
-    this.tyreGain.gain.setTargetAtTime(squeal * 0.24 * this.volumes.sfx, now, 0.05);
+    this.tyreGain.gain.setTargetAtTime(squeal * 0.24, now, 0.05);
+
+    // the recorded tyre scrub, mixed under the squeal
+    if (this.skidSampleSrc) {
+      this.skidSampleSrc.playbackRate.setTargetAtTime(clamp(0.7 + speed / 90, 0.6, 2.2), now, 0.08);
+      this.skidSampleFilter.frequency.setTargetAtTime(1100 + squeal * 1400, now, 0.06);
+      this.skidSampleGain.gain.setTargetAtTime(squeal * 0.2, now, 0.05);
+    }
 
     const rough = offRoad ? clamp01(speed / 30) : 0;
     const freq =
       surface === 'gravel' ? 1400 : surface === 'dirt' ? 900 : surface === 'sand' ? 700 : surface === 'grass' ? 500 : 320;
     this.surfaceFilter.frequency.setTargetAtTime(freq, now, 0.1);
-    this.surfaceGain.gain.setTargetAtTime(rough * 0.14 * this.volumes.sfx, now, 0.1);
+    this.surfaceGain.gain.setTargetAtTime(rough * 0.14, now, 0.1);
 
     this.windFilter.frequency.setTargetAtTime(300 + speed * 22, now, 0.15);
-    this.windGain.gain.setTargetAtTime(clamp01((speed - 8) / 60) * 0.14 * this.volumes.sfx, now, 0.15);
+    this.windGain.gain.setTargetAtTime(clamp01((speed - 8) / 60) * 0.14, now, 0.15);
     void dt;
   }
 
@@ -309,8 +414,37 @@ export class AudioEngine {
   /** Metallic impact - energy scales the loudness and brightness. */
   crash(energy: number, position?: { x: number; y: number; z: number }) {
     if (!this.ctx) return;
-    const e = clamp01(energy / 40000);
+    const e = impactSeverity(energy);
     const gain = 0.12 + e * 0.55;
+
+    // the recorded hit, played once and panned to the impact
+    if (this.impactBuffer) {
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.impactBuffer;
+      src.playbackRate.value = 0.86 + Math.random() * 0.28 - e * 0.12;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.18 + e * 0.52, now);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.7 + e * 0.5);
+      src.connect(g);
+      if (position) {
+        const panner = ctx.createPanner();
+        panner.panningModel = 'HRTF';
+        panner.distanceModel = 'inverse';
+        panner.refDistance = 6;
+        panner.maxDistance = 260;
+        panner.positionX.value = position.x;
+        panner.positionY.value = position.y;
+        panner.positionZ.value = position.z;
+        g.connect(panner).connect(this.sfxGain);
+      } else {
+        g.connect(this.sfxGain);
+      }
+      src.start(now);
+      src.stop(now + 1.4);
+    }
+
     this.burst(0.18 + e * 0.4, 220 + e * 900, 1.1, gain, position);
     this.burst(0.1 + e * 0.2, 2400 + e * 2600, 2.4, gain * 0.5, position);
     // ringing metal
@@ -400,7 +534,7 @@ export class AudioEngine {
   /** Very simple procedural music bed. */
   updateMusic(dt: number, playing: boolean) {
     if (!this.ctx || !this.engineStarted) return;
-    this.musicGain.gain.setTargetAtTime(playing ? this.volumes.music * 0.12 : 0, this.ctx.currentTime, 0.4);
+    this.musicLevel.gain.setTargetAtTime(playing ? 0.12 : 0, this.ctx.currentTime, 0.4);
     if (!playing) return;
     this.musicTimer -= dt;
     if (this.musicTimer > 0) return;
@@ -419,7 +553,7 @@ export class AudioEngine {
     g.gain.setValueAtTime(0.0001, now);
     g.gain.exponentialRampToValueAtTime(0.5, now + 0.02);
     g.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-    osc.connect(g).connect(this.musicGain);
+    osc.connect(g).connect(this.musicLevel);
     osc.start(now);
     osc.stop(now + 0.5);
   }

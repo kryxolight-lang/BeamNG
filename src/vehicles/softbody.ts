@@ -12,6 +12,7 @@
  */
 import type { VehicleDef } from '../physics/types';
 import { buildProfile, SECTION_POINT_COUNT, type Station } from './profile';
+import { DETACHABLE_PANELS, panelForSide } from './panels';
 
 export interface SoftNode {
   x: number;
@@ -64,25 +65,13 @@ export interface SoftBodyDef {
 /** Slots: 0 top-left, 1 top-centre, 2 top-right, 3 mid-left, 4 mid-right, 5 bottom-left, 6 bottom-centre, 7 bottom-right */
 const SLOT_COUNT = 8;
 
-function sidePart(base: string, z: number): string {
-  if (z > 0.02) return `${base}R`;
-  if (z < -0.02) return `${base}L`;
-  return 'body';
-}
-
-const DETACHABLE = new Set([
-  'bumperF',
-  'bumperR',
-  'hood',
-  'trunk',
-  'doorL',
-  'doorR',
-  'fenderL',
-  'fenderR',
-  'quarterL',
-  'quarterR',
-  'roof',
-]);
+/**
+ * The panels that span the whole width of the car.  A bonnet or a boot is one
+ * piece of bodywork, so it is a single panel and not one per side - the same
+ * is true for the bumpers.  The doors, the wings and the rear quarters come
+ * in pairs and are named after the side they are on.
+ */
+const DETACHABLE = DETACHABLE_PANELS;
 
 export function buildSoftBody(def: VehicleDef): SoftBodyDef {
   const stations = buildProfile(def.profile);
@@ -112,7 +101,7 @@ export function buildSoftBody(def: VehicleDef): SoftBodyDef {
     ];
     for (let k = 0; k < SLOT_COUNT; k++) {
       const [z, y, x] = positions[k];
-      let part = sidePart(basePart, z);
+      let part = panelForSide(basePart, z);
       // the roof panel is the top centre of the cabin
       if (isCabin && k === 1) part = 'roof';
       if (k === 6) part = 'body';

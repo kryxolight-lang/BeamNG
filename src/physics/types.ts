@@ -92,6 +92,8 @@ export interface VehicleDef {
   interiorColor: string;
   /** engine sound character */
   sound: { base: number; cylinders: number; growl: number; turbo: boolean; diesel: boolean };
+  /** name of the imported model in public/models/cars, if there is one */
+  model?: string;
   stats: {
     power: number;
     torque: number;

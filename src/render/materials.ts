@@ -191,3 +191,36 @@ export function applyPaintFinish(material: THREE.MeshPhysicalMaterial, finish: P
   }
   material.needsUpdate = true;
 }
+
+/**
+ * A private copy of a material library.  Imported models bring their own
+ * colours, so every car needs its own paint, glass and lamp materials -
+ * otherwise the paint of one car would show up on all the others.
+ */
+export function cloneMaterials(library: MaterialLibrary): MaterialLibrary {
+  const clone = <T extends THREE.Material>(m: T): T => m.clone();
+  return {
+    paint: clone(library.paint),
+    paintDark: clone(library.paintDark),
+    glass: clone(library.glass),
+    chrome: clone(library.chrome),
+    darkMetal: clone(library.darkMetal),
+    plastic: clone(library.plastic),
+    rubber: clone(library.rubber),
+    rim: clone(library.rim),
+    interior: clone(library.interior),
+    seat: clone(library.seat),
+    headlight: clone(library.headlight),
+    tail: clone(library.tail),
+    brake: clone(library.brake),
+    indicator: clone(library.indicator),
+    indicatorR: clone(library.indicatorR),
+    reverse: clone(library.reverse),
+    fog: clone(library.fog),
+    lightbarRed: clone(library.lightbarRed),
+    lightbarBlue: clone(library.lightbarBlue),
+    exhaust: clone(library.exhaust),
+    disc: clone(library.disc),
+    caliper: clone(library.caliper),
+  };
+}

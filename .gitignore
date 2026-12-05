@@ -9,3 +9,4 @@ dist-ssr
 .vercel
 stats.html
 artifacts/validation
+artifacts/look
