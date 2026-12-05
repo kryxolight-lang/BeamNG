@@ -9,6 +9,42 @@ export function installDomShim() {
   const g = globalThis as unknown as Record<string, unknown>;
   if (g.document) return;
 
+  // three reads `self.URL` when it loads a texture, and the models that come
+  // with a colour map need it
+  if (!g.self) g.self = g;
+
+  // There is no image decoder in node, so an image reports an error as soon
+  // as it is loaded.  The geometry of a model is still complete, so the
+  // tests can look at it.
+  const makeImage = () => {
+    const listeners: Record<string, ((e: unknown) => void)[]> = {};
+    const img = {
+      width: 4,
+      height: 4,
+      complete: false,
+      addEventListener(type: string, fn: (e: unknown) => void) {
+        (listeners[type] ??= []).push(fn);
+      },
+      removeEventListener(type: string, fn: (e: unknown) => void) {
+        const list = listeners[type];
+        if (!list) return;
+        const at = list.indexOf(fn);
+        if (at >= 0) list.splice(at, 1);
+      },
+      set src(value: string) {
+        void value;
+        queueMicrotask(() => {
+          img.complete = true;
+          for (const fn of listeners.error ?? []) fn({ type: 'error' });
+        });
+      },
+      get src() {
+        return '';
+      },
+    };
+    return img;
+  };
+
   const makeContext = () => ({
     createLinearGradient: () => ({ addColorStop: () => {} }),
     createRadialGradient: () => ({ addColorStop: () => {} }),
@@ -61,12 +97,15 @@ export function installDomShim() {
       getContext: () => makeContext(),
       toDataURL: () => 'data:image/png;base64,',
     }),
-    createElementNS: () => ({
-      width: 4,
-      height: 4,
-      style: {},
-      getContext: () => makeContext(),
-    }),
+    createElementNS: (ns: string) =>
+      ns === 'img'
+        ? makeImage()
+        : {
+            width: 4,
+            height: 4,
+            style: {},
+            getContext: () => makeContext(),
+          },
     getElementById: () => null,
     querySelector: () => null,
     querySelectorAll: () => [],

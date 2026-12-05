@@ -38,6 +38,7 @@ import { Sky } from './render/sky';
 import { ParticleSystem } from './render/effects';
 import { SkidMarks } from './render/effects';
 import { WorldView } from './render/worldMesh';
+import { loadPropModels } from './render/propAssets';
 import { cloneMaterials, createMaterials, type MaterialLibrary } from './render/materials';
 import {
   applySnapshotToModel,
@@ -65,6 +66,7 @@ type AppState = 'boot' | 'menu' | 'playing' | 'paused' | 'garage' | 'replay' | '
 
 interface MenuBusEvents {
   play: [string];
+  mapChange: [string];
   garage: [];
   settings: [];
   controls: [];
@@ -247,6 +249,10 @@ class Game {
     this.menuEvents.on('play', (mode) => {
       void this.startMode(mode as GameMode);
     });
+    this.menuEvents.on('mapChange', () => {
+      // the map is remembered, so the next free roam starts on it
+      localStorage.setItem('beamng.map', this.menus.selectedMap);
+    });
     this.menuEvents.on('garage', () => this.openGarage());
     this.menuEvents.on('resume', () => this.resume());
     this.menuEvents.on('quit', () => this.toMenu());
@@ -384,10 +390,14 @@ class Game {
       this.worldView.dispose();
     }
     const segments = this.qualitySegments();
+    // the scenery of the map comes from imported models
+    const names = [...new Set(world.props.map((p) => p.model).filter((n): n is string => !!n))];
+    const propModels = names.length ? await loadPropModels(names) : new Map();
     this.worldView = new WorldView(this.map, world, {
       segments,
       shadows: this.settings.settings.shadows,
       mobile: isTouchDevice(),
+      propModels,
     });
     this.renderer.scene.add(this.worldView.group);
     this.hud.setMap(this.map);
@@ -396,8 +406,10 @@ class Game {
   private qualitySegments() {
     const q = this.settings.settings.quality;
     const size = this.map.size;
-    const base = q === 'ultra' ? 320 : q === 'high' ? 240 : q === 'medium' ? 160 : q === 'low' ? 96 : 80;
-    return Math.max(48, Math.min(base, Math.round(size / 8)));
+    // The ground has to be fine enough for the roads to stay visible, so the
+    // number of segments follows the size of the map.
+    const base = q === 'ultra' ? 448 : q === 'high' ? 384 : q === 'medium' ? 320 : q === 'low' ? 192 : 160;
+    return Math.max(48, Math.min(base, Math.round(size / 6)));
   }
 
   /**
@@ -544,7 +556,9 @@ class Game {
   private async startMode(mode: GameMode) {
     const def = MODES[mode] ?? MODES.freeroam;
     this.mode = mode;
-    await this.loadWorld(def.map);
+    // free roam is played on the map the player picked in the menu
+    const mapId = mode === 'freeroam' ? this.menus.selectedMap : def.map;
+    await this.loadWorld(mapId);
 
     const vehicleId = def.vehicle;
     this.menus.setVehicle(vehicleId);

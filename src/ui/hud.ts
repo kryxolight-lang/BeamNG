@@ -183,162 +183,227 @@ export class Hud {
   private lastNotificationKey = '';
 
   /** ---------------- gauge cluster ---------------- */
+  /**
+   * The gauge cluster.
+   *
+   * It follows the cluster of the real game: a big tachometer with the
+   * speed in a panel that sits on top of it, the gear below the speed and
+   * the warning lights along the bottom.
+   */
   private drawGauges(data: HudData) {
     const ctx = this.gctx;
     const w = this.gauges.width;
     const h = this.gauges.height;
     ctx.clearRect(0, 0, w, h);
 
-    // panel
-    ctx.save();
-    roundRect(ctx, 4, 4, w - 8, h - 8, 18);
-    ctx.fillStyle = 'rgba(14,17,22,0.78)';
+    const speed = Math.abs(data.speed) * this.unitFactor;
+
+    // ------------------------------------------------------- tachometer ---
+    const cx = 300;
+    const cy = 116;
+    const r = 96;
+    const start = Math.PI * 0.75;
+    const end = Math.PI * 2.25;
+    const maxRpm = Math.max(1000 * Math.round((data.redline * 1.12) / 1000), 8000);
+    const t = clamp01(data.rpm / maxRpm);
+    const redFrac = clamp01(data.redline / maxRpm);
+
+    // the face of the dial
+    const face = ctx.createRadialGradient(cx, cy - 34, 6, cx, cy, r + 16);
+    face.addColorStop(0, 'rgba(34,38,47,0.94)');
+    face.addColorStop(0.72, 'rgba(17,20,26,0.94)');
+    face.addColorStop(1, 'rgba(8,10,13,0.94)');
+    ctx.fillStyle = face;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r + 14, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = 'rgba(255,255,255,0.10)';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.5;
     ctx.stroke();
-    ctx.restore();
 
-    // --- speed ---
-    const speed = Math.abs(data.speed) * this.unitFactor;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#eef2f7';
-    ctx.font = '700 54px Inter, system-ui, sans-serif';
-    ctx.fillText(String(Math.round(speed)), 24, 92);
-    ctx.fillStyle = '#8b93a1';
-    ctx.font = '600 12px Inter, system-ui, sans-serif';
-    ctx.fillText(this.unitLabel.toUpperCase(), 26, 110);
-
-    // gear
-    const gearText = data.gearLabel || 'N';
-    ctx.textAlign = 'center';
-    ctx.fillStyle = data.gearLabel === 'R' ? '#ff4436' : '#ff5a1f';
-    ctx.font = '800 40px Inter, system-ui, sans-serif';
-    ctx.fillText(gearText, 132, 84);
-    ctx.fillStyle = '#8b93a1';
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
-    ctx.fillText('GEAR', 132, 100);
-
-    // --- rpm dial ---
-    const cx = 258;
-    const cy = 100;
-    const r = 74;
-    const start = Math.PI * 0.78;
-    const end = Math.PI * 2.22;
-    const maxRpm = Math.max(data.redline * 1.12, 7000);
-    const t = clamp01(data.rpm / maxRpm);
-
-    ctx.lineWidth = 9;
-    ctx.lineCap = 'round';
-    ctx.strokeStyle = 'rgba(255,255,255,0.09)';
+    // the track of the dial
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = 'rgba(255,255,255,0.10)';
     ctx.beginPath();
     ctx.arc(cx, cy, r, start, end);
     ctx.stroke();
-
-    // redline zone
-    ctx.strokeStyle = 'rgba(255,60,40,0.55)';
+    // the red line
+    ctx.strokeStyle = '#ff3b2f';
     ctx.beginPath();
-    ctx.arc(cx, cy, r, start + (end - start) * (data.redline / maxRpm), end);
+    ctx.arc(cx, cy, r, start + (end - start) * redFrac, end);
+    ctx.stroke();
+    // the value
+    ctx.strokeStyle = t > redFrac ? '#ff4436' : '#f2f5f9';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(cx, cy, r - 5, start, start + (end - start) * t);
     ctx.stroke();
 
-    // value arc
-    const grad = ctx.createLinearGradient(cx - r, cy, cx + r, cy);
-    grad.addColorStop(0, '#39d0ff');
-    grad.addColorStop(0.7, '#ff5a1f');
-    grad.addColorStop(1, '#ff3b2f');
-    ctx.strokeStyle = grad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, start, start + (end - start) * t);
-    ctx.stroke();
-
-    // ticks
-    ctx.lineWidth = 2;
-    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
-    for (let i = 0; i <= 10; i++) {
-      const a = start + ((end - start) * i) / 10;
-      const inner = r - 14;
-      const outer = r - 7;
+    // the ticks of the dial, numbered in thousands of revolutions
+    const steps = 8;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= steps; i++) {
+      const frac = i / steps;
+      const a = start + (end - start) * frac;
+      const over = frac > redFrac;
+      const inner = r - 15;
+      const outer = r - 6;
+      ctx.strokeStyle = over ? '#ff4436' : 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(cx + Math.cos(a) * inner, cy + Math.sin(a) * inner);
       ctx.lineTo(cx + Math.cos(a) * outer, cy + Math.sin(a) * outer);
       ctx.stroke();
+      // the numbers of the dial
+      const label = Math.max(1, Math.round((maxRpm * frac) / 1000));
+      ctx.fillStyle = over ? '#ff6a5a' : 'rgba(233,237,243,0.82)';
+      ctx.font = '700 12px Inter, system-ui, sans-serif';
+      ctx.fillText(
+        String(label),
+        cx + Math.cos(a) * (r - 31),
+        cy + Math.sin(a) * (r - 31),
+      );
     }
 
-    // needle
+    // the needle
     const na = start + (end - start) * t;
-    ctx.strokeStyle = '#ff4436';
-    ctx.lineWidth = 3;
+    ctx.strokeStyle = t > redFrac ? '#ff4436' : '#ff6a2a';
+    ctx.lineWidth = 3.5;
+    ctx.lineCap = 'round';
     ctx.beginPath();
-    ctx.moveTo(cx - Math.cos(na) * 10, cy - Math.sin(na) * 10);
-    ctx.lineTo(cx + Math.cos(na) * (r - 16), cy + Math.sin(na) * (r - 16));
+    ctx.moveTo(cx - Math.cos(na) * 14, cy - Math.sin(na) * 14);
+    ctx.lineTo(cx + Math.cos(na) * (r - 20), cy + Math.sin(na) * (r - 20));
     ctx.stroke();
-    ctx.fillStyle = '#2a2f38';
+    ctx.fillStyle = '#232830';
     ctx.beginPath();
-    ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+    ctx.arc(cx, cy, 7, 0, Math.PI * 2);
     ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
 
+    // the revolutions in the middle of the dial
+    ctx.textAlign = 'center';
     ctx.fillStyle = '#eef2f7';
-    ctx.font = '700 22px Inter, system-ui, sans-serif';
-    ctx.fillText(String(Math.round(data.rpm)), cx, cy + 30);
+    ctx.font = '800 26px Inter, system-ui, sans-serif';
+    ctx.fillText(String(Math.round(data.rpm)), cx, cy + 46);
     ctx.fillStyle = '#8b93a1';
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
-    ctx.fillText('RPM', cx, cy + 44);
+    ctx.font = '700 9px Inter, system-ui, sans-serif';
+    ctx.fillText('RPM', cx, cy + 60);
 
-    // boost bar
-    if (data.boost > 0.01) {
-      ctx.fillStyle = '#39d0ff';
-      ctx.fillRect(cx - 40, cy + 52, 80 * clamp01(data.boost), 4);
-      ctx.fillStyle = 'rgba(255,255,255,0.12)';
-      ctx.fillRect(cx - 40 + 80 * clamp01(data.boost), cy + 52, 80 * (1 - clamp01(data.boost)), 4);
-    }
+    // ------------------------------------------------------- speed panel ---
+    const px = 124;
+    const py = 40;
+    const pw = 126;
+    const ph = 104;
+    ctx.beginPath();
+    ctx.moveTo(px + 14, py);
+    ctx.lineTo(px + pw, py);
+    ctx.lineTo(px + pw, py + ph - 14);
+    ctx.lineTo(px + pw - 14, py + ph);
+    ctx.lineTo(px, py + ph);
+    ctx.lineTo(px, py + 14);
+    ctx.closePath();
+    const panel = ctx.createLinearGradient(px, py, px, py + ph);
+    panel.addColorStop(0, 'rgba(20,23,29,0.95)');
+    panel.addColorStop(1, 'rgba(9,11,14,0.95)');
+    ctx.fillStyle = panel;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
 
-    // --- indicator lights ---
+    // the speed
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#f4f7fb';
+    ctx.font = '800 54px Inter, system-ui, sans-serif';
+    ctx.fillText(String(Math.round(speed)), px + pw / 2, py + 62);
+    ctx.fillStyle = '#98a1b0';
+    ctx.font = '700 12px Inter, system-ui, sans-serif';
+    ctx.fillText(this.unitLabel.toUpperCase(), px + pw / 2, py + 84);
+
+    // the gear
+    const gearText = data.gearLabel || 'N';
+    const gx = px + pw / 2 - 19;
+    const gy = py + ph + 8;
+    ctx.fillStyle = 'rgba(12,14,18,0.92)';
+    ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, gx, gy, 38, 42, 6);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = gearText === 'R' ? '#ff4436' : '#ff8b1f';
+    ctx.font = '800 30px Inter, system-ui, sans-serif';
+    ctx.fillText(gearText, gx + 19, gy + 31);
+    ctx.fillStyle = '#7d8797';
+    ctx.font = '700 9px Inter, system-ui, sans-serif';
+    ctx.fillText('GEAR', gx + 19, gy + 56);
+
+    // ------------------------------------------------------ warning lights -
     const lights: [string, boolean, string][] = [
       ['ABS', data.flags.abs, '#39d0ff'],
       ['TC', data.flags.traction, '#39d0ff'],
-      ['ESC', data.flags.stability, '#39d0ff'],
-      ['P', data.flags.parking, '#ff5a1f'],
+      ['ESP', data.flags.stability, '#39d0ff'],
+      ['P', data.flags.parking, '#ff8b1f'],
       ['ENG', data.flags.engine, '#ff4436'],
-      ['OIL', data.flags.oil, '#ff5a1f'],
-      ['BAT', data.flags.battery, '#ff5a1f'],
-      ['FUEL', data.flags.fuel, '#ff5a1f'],
+      ['OIL', data.flags.oil, '#ff8b1f'],
+      ['BAT', data.flags.battery, '#ff8b1f'],
+      ['FUEL', data.flags.fuel, '#ff8b1f'],
       ['TEMP', data.flags.temperature, '#ff4436'],
       ['LAMP', data.flags.lights, '#e9edf3'],
-      ['HAZ', data.flags.hazards, '#ff5a1f'],
+      ['HAZ', data.flags.hazards, '#ff8b1f'],
     ];
-    const startX = 20;
-    const lightY = 140;
+    const lightY = h - 22;
+    const lightX0 = 126;
+    const lightStep = (w - lightX0 - 10) / lights.length;
     ctx.textAlign = 'center';
-    ctx.font = '700 9px Inter, system-ui, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '700 8px Inter, system-ui, sans-serif';
     lights.forEach((l, i) => {
-      const x = startX + i * ((w - 60) / lights.length);
-      ctx.fillStyle = l[1] ? l[2] : 'rgba(255,255,255,0.13)';
+      const x = lightX0 + i * lightStep + lightStep / 2;
+      ctx.fillStyle = l[1] ? l[2] : 'rgba(255,255,255,0.10)';
       ctx.beginPath();
-      ctx.arc(x + 12, lightY, 5, 0, Math.PI * 2);
+      ctx.arc(x, lightY - 6, 5, 0, Math.PI * 2);
       ctx.fill();
-      ctx.fillStyle = l[1] ? 'rgba(255,255,255,0.85)' : 'rgba(255,255,255,0.28)';
-      ctx.fillText(l[0], x + 12, lightY + 20);
+      if (l[1]) {
+        ctx.fillStyle = 'rgba(255,255,255,0.16)';
+        ctx.beginPath();
+        ctx.arc(x, lightY - 6, 8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = l[1] ? 'rgba(255,255,255,0.9)' : 'rgba(255,255,255,0.26)';
+      ctx.fillText(l[0], x, lightY + 16);
     });
 
-    // fuel + temperature bars
-    const barY = h - 26;
+    // ----------------------------------------------------- fuel + temperature
+    const barY = h - 40;
+    const barW = 104;
+    ctx.textAlign = 'left';
+    ctx.font = '700 9px Inter, system-ui, sans-serif';
+    ctx.fillStyle = '#7d8797';
+    ctx.fillText('FUEL', 12, barY - 5);
     ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    ctx.fillRect(24, barY, 110, 6);
+    ctx.fillRect(12, barY, barW, 6);
     ctx.fillStyle = data.fuel < 0.15 ? '#ff4436' : '#46d16a';
-    ctx.fillRect(24, barY, 110 * clamp01(data.fuel), 6);
+    ctx.fillRect(12, barY, barW * clamp01(data.fuel), 6);
+
+    ctx.fillStyle = '#7d8797';
+    ctx.fillText('TEMP', 12, barY + 19);
     ctx.fillStyle = 'rgba(255,255,255,0.12)';
-    ctx.fillRect(150, barY, 110, 6);
+    ctx.fillRect(12, barY + 24, barW, 6);
     const temp = clamp01((data.temperature - 0.2) / 0.8);
     ctx.fillStyle = temp > 0.75 ? '#ff4436' : temp > 0.5 ? '#f2c14a' : '#39d0ff';
-    ctx.fillRect(150, barY, 110 * temp, 6);
-    ctx.fillStyle = '#8b93a1';
-    ctx.font = '600 9px Inter, system-ui, sans-serif';
-    ctx.textAlign = 'left';
-    ctx.fillText('FUEL', 24, barY - 5);
-    ctx.fillText('TEMP', 150, barY - 5);
+    ctx.fillRect(12, barY + 24, barW * temp, 6);
+
+    // the boost of a turbo engine
+    if (data.boost > 0.01) {
+      ctx.fillStyle = 'rgba(57,208,255,0.9)';
+      ctx.fillRect(12, barY + 44, barW * clamp01(data.boost), 4);
+    }
   }
 
-  /** ---------------- damage diagram ---------------- */
   private drawDamage(data: HudData) {
     const ctx = this.dctx;
     const w = this.damageCanvas.width;

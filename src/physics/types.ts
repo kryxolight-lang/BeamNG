@@ -305,6 +305,8 @@ export interface WorkerWorld {
     mountainHeight: number;
     desertStart: number;
     townZones: { x: number; z: number; r: number }[];
+    /** how wide the flat ground around a road is */
+    roadCorridor: number;
   };
   roads: {
     id: string;
@@ -356,4 +358,8 @@ export interface WorkerProp {
   ry: number;
   mass: number;
   breakable: boolean;
+  /** the model of the prop, relative to the models of the scenery */
+  model?: string;
+  /** the size of the model, one is the size it was built in */
+  scale?: number;
 }

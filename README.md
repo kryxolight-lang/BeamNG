@@ -118,6 +118,23 @@ Every module shares one convention: **`+X` forward, `+Y` up, `+Z` right**. The
 quaternion rotates the body frame into the world frame, and the renderer draws colliders
 with the same `rotation.y` value the physics uses, so what you see is what you hit.
 
+## Third party assets
+
+The scenery and the vehicle models come from the kits of Kenney
+(https://kenney.nl/assets), which are published under the Creative Commons
+Zero (CC0) public domain dedication:
+
+- **Car Kit** - the karts of the garage and the colour map in
+  `public/models/cars/Textures`
+- **Nature Kit** - the trees, the rocks and the bushes of the maps, in
+  `public/models/props/nature`
+- **Fantasy Town Kit** - the buildings, the market stalls and the lanterns of
+  the maps, in `public/models/props/town`
+
+The samples in `public/audio` come from the Kenney Starter Kit Racing, which
+is published under the MIT licence.  The details are in the `ATTRIBUTION.txt`
+next to the files.
+
 ## Licence
 
 Original work. All vehicle designs are fictional and brand-free.

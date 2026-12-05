@@ -63,7 +63,7 @@
         </div>
 
         <div id="hud-bottom-right">
-          <canvas id="gauges" width="360" height="230"></canvas>
+          <canvas id="gauges" width="440" height="260"></canvas>
           <div id="hud-buttons">
             <button class="hud-btn" id="btn-engine" title="Engine start / stop">IGN</button>
             <button class="hud-btn" id="btn-camera" title="Camera">CAM</button>
@@ -117,6 +117,9 @@
               <button class="menu-btn" data-action="fullscreen">Fullscreen</button>
             </div>
             <div class="menu-col">
+              <h3>Map</h3>
+              <select id="menu-map" class="menu-select"></select>
+              <div class="menu-hint" id="map-hint"></div>
               <h3>Vehicle</h3>
               <select id="menu-vehicle" class="menu-select"></select>
               <div id="vehicle-preview" class="vehicle-preview">

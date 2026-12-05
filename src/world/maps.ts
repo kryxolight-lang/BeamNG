@@ -221,7 +221,7 @@ const westCoast: MapDefinition = {
   ],
   colliders: [],
   props: [],
-  spawn: { position: [-520, 0, 0], heading: 0 },
+  spawn: { position: [-560, 0, -180], heading: 0 },
   bounds: 1900,
   landmarks: [
     { x: -180, z: 260, label: 'Silver Bay' },
@@ -348,7 +348,7 @@ const industrial: MapDefinition = {
   ],
   colliders: [],
   props: [],
-  spawn: { position: [-160, 0.2, 20], heading: -Math.PI / 2 },
+  spawn: { position: [-100, 0.2, 20], heading: 0 },
   bounds: 330,
   landmarks: [
     { x: 0, z: 0, label: 'Drift Lot' },
@@ -612,8 +612,106 @@ function buildIndustrialProps(): Omit<WorkerProp, 'id'>[] {
       breakable: true,
     });
   }
+  // the market street of the docks, built from the Fantasy Town Kit.
+  // it runs along the north side of the dock road, so the player drives
+  // straight through the market when the loop is used
+  for (let i = 0; i < 9; i++) {
+    const x = -150 + i * 24;
+    out.push({
+      kind: 'box',
+      model: i % 3 === 0 ? 'town/stall-green' : i % 3 === 1 ? 'town/stall-red' : 'town/wall-block',
+      scale: 1.6,
+      x,
+      y: 0,
+      z: 33,
+      ry: 0,
+      mass: 400,
+      breakable: true,
+    });
+  }
+  // the street lamps of the market street
+  for (let i = 0; i < 6; i++) {
+    out.push({
+      kind: 'pole',
+      model: 'town/lantern',
+      scale: 2.4,
+      x: -145 + i * 34,
+      y: 0,
+      z: 44,
+      ry: 0,
+      mass: 120,
+      breakable: true,
+    });
+  }
+  // the windmill on the hill behind the warehouses
+  out.push({
+    kind: 'box',
+    model: 'town/windmill',
+    scale: 2.6,
+    x: 150,
+    y: 0,
+    z: 95,
+    ry: 0.7,
+    mass: 2000,
+    breakable: false,
+  });
+  // the carts that are left standing around the market
+  for (let i = 0; i < 4; i++) {
+    out.push({
+      kind: 'box',
+      model: i % 2 === 0 ? 'town/cart' : 'town/cart-high',
+      scale: 1.4,
+      x: -120 + i * 30,
+      y: 0,
+      z: 56 + (i % 2) * 6,
+      ry: i * 0.8,
+      mass: 260,
+      breakable: true,
+    });
+  }
+  // the hedges that line the road
+  for (let i = 0; i < 14; i++) {
+    out.push({
+      kind: 'box',
+      model: i % 2 === 0 ? 'town/hedge' : 'town/hedge-large',
+      scale: 1.5,
+      x: -140 + i * 20,
+      y: 0,
+      z: 70,
+      ry: 0,
+      mass: 200,
+      breakable: true,
+    });
+  }
   return out;
 }
+
+/** The trees of the scenery, taken from the Kenney Nature Kit. */
+const TREE_MODELS = [
+  'nature/tree_default',
+  'nature/tree_detailed',
+  'nature/tree_oak',
+  'nature/tree_pineDefaultA',
+  'nature/tree_pineTallA',
+  'nature/tree_pineRoundA',
+  'nature/tree_fat',
+  'nature/tree_simple',
+  'nature/tree_blocks',
+];
+
+/** The rocks, the bushes and the stumps of the scenery. */
+const UNDERGROWTH = [
+  'nature/rock_largeA',
+  'nature/rock_largeC',
+  'nature/rock_smallA',
+  'nature/rock_tallA',
+  'nature/plant_bush',
+  'nature/plant_bushLarge',
+  'nature/plant_bushSmall',
+  'nature/stump_round',
+  'nature/log',
+  'nature/grass_large',
+];
 
 /** Populates the map with buildings, guardrails, trees and poles. */
 function buildScenery(map: MapDefinition, terrain: Terrain): {
@@ -686,17 +784,138 @@ function buildScenery(map: MapDefinition, terrain: Terrain): {
         restitution: 0.08,
       });
       props.push({ kind: 'pole', x: x + hx + 2, y, z, ry: 0, mass: 90, breakable: true });
+      // the building itself, built from the walls and the roof of the town
+      props.push({
+        kind: 'box',
+        model: 'town/wall-block',
+        scale: hx * 0.55,
+        x,
+        y,
+        z,
+        ry: 0,
+        mass: 1200,
+        breakable: false,
+      });
+      props.push({
+        kind: 'box',
+        model: 'town/roof-gable',
+        scale: hx * 0.55,
+        x,
+        y: y + hy,
+        z,
+        ry: 0,
+        mass: 400,
+        breakable: false,
+      });
     }
-    // trees
-    for (let i = 0; i < 240; i++) {
+    // the market square of the town
+    for (let i = 0; i < 8; i++) {
+      const x = -210 + i * 26;
+      const z = 250 + (i % 2) * 12;
+      const y = terrain.baseHeight(x, z);
+      props.push({
+        kind: 'box',
+        model: i % 2 === 0 ? 'town/stall-green' : 'town/stall-red',
+        scale: 1.7,
+        x,
+        y,
+        z,
+        ry: i * 0.4,
+        mass: 320,
+        breakable: true,
+      });
+    }
+    // the well of the square
+    {
+      const x = -150;
+      const z = 262;
+      const y = terrain.baseHeight(x, z);
+      props.push({
+        kind: 'box',
+        model: 'town/fountain-round',
+        scale: 1.6,
+        x,
+        y,
+        z,
+        ry: 0,
+        mass: 900,
+        breakable: false,
+      });
+    }
+    // the lamps of the square
+    for (let i = 0; i < 6; i++) {
+      const x = -200 + i * 34;
+      const z = 240;
+      const y = terrain.baseHeight(x, z);
+      props.push({
+        kind: 'pole',
+        model: 'town/lantern',
+        scale: 2.2,
+        x,
+        y,
+        z,
+        ry: 0,
+        mass: 110,
+        breakable: true,
+      });
+    }
+    // the hedges around the square
+    for (let i = 0; i < 10; i++) {
+      const x = -215 + i * 28;
+      const z = 226;
+      const y = terrain.baseHeight(x, z);
+      props.push({
+        kind: 'box',
+        model: i % 2 === 0 ? 'town/hedge' : 'town/hedge-large',
+        scale: 1.5,
+        x,
+        y,
+        z,
+        ry: 0,
+        mass: 180,
+        breakable: true,
+      });
+    }
+    // The forests of the map.  The trees grow in groves, because a forest
+    // that is spread evenly over the map looks like a park.  A tree never
+    // stands on a road, so the highways stay clear.
+    const plantTree = (x: number, z: number, index: number, scale: number) => {
+      if (Math.abs(x) > map.bounds || Math.abs(z) > map.bounds) return;
+      const y = terrain.baseHeight(x, z);
+      if (y < 2 || y > 320) return;
+      // keep the road clear, the trees stand beside it
+      const info = terrain.roadInfo(x, z);
+      if (info.road && info.dist < info.road.width * 0.5 + 7) return;
+      props.push({
+        kind: 'tree',
+        model: TREE_MODELS[index % TREE_MODELS.length],
+        scale,
+        x,
+        y,
+        z,
+        ry: (index % 7) * 0.4,
+        mass: 400,
+        breakable: true,
+      });
+    };
+    // the groves
+    for (let g = 0; g < 14; g++) {
+      const ga = (g * 2.399) % (Math.PI * 2);
+      const gr = 220 + ((g * 311) % 1500);
+      const gx = Math.cos(ga) * gr - 200;
+      const gz = Math.sin(ga) * gr;
+      const size = 12 + (g % 4) * 5;
+      for (let i = 0; i < size; i++) {
+        const a = (i * 2.399 + g) % (Math.PI * 2);
+        const r = 8 + ((i * 37) % 46);
+        plantTree(gx + Math.cos(a) * r, gz + Math.sin(a) * r, g * 31 + i, 3.4 + (i % 5) * 0.55);
+      }
+    }
+    // and the trees that stand on their own
+    for (let i = 0; i < 260; i++) {
       const a = (i * 2.399) % (Math.PI * 2);
       const r = 120 + ((i * 137) % 1500);
-      const x = Math.cos(a) * r - 200;
-      const z = Math.sin(a) * r;
-      if (Math.abs(x) > map.bounds || Math.abs(z) > map.bounds) continue;
-      const y = terrain.baseHeight(x, z);
-      if (y < 2 || y > 320) continue;
-      props.push({ kind: 'tree', x, y, z, ry: (i % 7) * 0.4, mass: 400, breakable: true });
+      plantTree(Math.cos(a) * r - 200, Math.sin(a) * r, i, 3.2 + (i % 6) * 0.5);
     }
     // palm trees along the coast
     for (let i = 0; i < 60; i++) {
@@ -704,7 +923,39 @@ function buildScenery(map: MapDefinition, terrain: Terrain): {
       const x = -900 + Math.sin(i * 0.7) * 40;
       const y = terrain.baseHeight(x, z);
       if (y < 0) continue;
-      props.push({ kind: 'tree', x, y, z, ry: i * 0.2, mass: 260, breakable: true });
+      props.push({
+        kind: 'tree',
+        model: i % 3 === 0 ? 'nature/tree_palm' : 'nature/tree_pineTallA',
+        scale: 3.8 + (i % 3) * 0.5,
+        x,
+        y,
+        z,
+        ry: i * 0.2,
+        mass: 260,
+        breakable: true,
+      });
+    }
+    // the undergrowth of the coast
+    for (let i = 0; i < 180; i++) {
+      const a = (i * 1.618) % (Math.PI * 2);
+      const r = 90 + ((i * 211) % 1400);
+      const x = Math.cos(a) * r - 200;
+      const z = Math.sin(a) * r;
+      if (Math.abs(x) > map.bounds || Math.abs(z) > map.bounds) continue;
+      const y = terrain.baseHeight(x, z);
+      if (y < 1 || y > 320) continue;
+      const model = UNDERGROWTH[i % UNDERGROWTH.length];
+      props.push({
+        kind: 'box',
+        model,
+        scale: 1.4 + (i % 4) * 0.7,
+        x,
+        y,
+        z,
+        ry: (i % 11) * 0.57,
+        mass: 60,
+        breakable: true,
+      });
     }
     // lamp posts along the highway
     const coast = spline2D(map.roads[0].points, 10);
@@ -722,6 +973,20 @@ function buildScenery(map: MapDefinition, terrain: Terrain): {
   }
 
   return { colliders, props };
+}
+
+/**
+ * How wide the flat ground around a road is.
+ *
+ * The terrain mesh is much coarser than a road.  If the ground beside a road
+ * is only flat over a few metres, the mesh rounds the hillside off and the
+ * road disappears under it.  The corridor is therefore wide enough to hold
+ * the mesh between the road and the slope, and it is the same number for the
+ * renderer and for the simulation, so the car always stands on the ground it
+ * can see.
+ */
+export function roadCorridorOf(size: number): number {
+  return Math.min(22, Math.max(7, size / 180));
 }
 
 /** Turns a map definition into the data the physics worker needs. */
@@ -771,9 +1036,12 @@ export function buildWorkerWorld(map: MapDefinition): WorkerWorld {
   const props = [...map.props, ...scenery.props];
 
   // Snap the spawn onto the closest road so the car always starts on tarmac
-  // and faces along it.
-  let spawnX = map.spawn.position[0];
-  let spawnZ = map.spawn.position[2];
+  // and faces along it.  The distance is always measured from the place the
+  // map asked for - the search position must not move while it runs.
+  const wantedX = map.spawn.position[0];
+  const wantedZ = map.spawn.position[2];
+  let spawnX = wantedX;
+  let spawnZ = wantedZ;
   let spawnHeading = map.spawn.heading;
   let bestDist = Infinity;
   for (const road of roads) {
@@ -785,11 +1053,11 @@ export function buildWorkerWorld(map: MapDefinition): WorkerWorld {
       const dz = b[2] - a[2];
       const lenSq = dx * dx + dz * dz;
       if (lenSq < 1e-6) continue;
-      let t = ((spawnX - a[0]) * dx + (spawnZ - a[2]) * dz) / lenSq;
+      let t = ((wantedX - a[0]) * dx + (wantedZ - a[2]) * dz) / lenSq;
       t = t < 0 ? 0 : t > 1 ? 1 : t;
       const px = a[0] + dx * t;
       const pz = a[2] + dz * t;
-      const d = Math.hypot(spawnX - px, spawnZ - pz);
+      const d = Math.hypot(wantedX - px, wantedZ - pz);
       if (d < bestDist) {
         bestDist = d;
         spawnX = px;
@@ -814,6 +1082,7 @@ export function buildWorkerWorld(map: MapDefinition): WorkerWorld {
       mountainHeight: map.terrain.mountainHeight,
       desertStart: map.terrain.desertStart,
       townZones: map.terrain.townZones,
+      roadCorridor: roadCorridorOf(map.size),
     },
     roads,
     colliders: colliders.map((c, i) => ({

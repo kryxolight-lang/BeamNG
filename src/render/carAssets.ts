@@ -45,6 +45,15 @@ export interface CarAsset {
   wheelbase: number;
   /** distance between the wheels of one axle */
   track: number;
+  /** the driver that sits in the car, if the model has one */
+  driver?: { geometry: THREE.BufferGeometry; material: THREE.Material };
+  /**
+   * Whether the model faces the other way.
+   *
+   * The models of the Car Kit are built with their nose towards negative Z,
+   * while the karts are built with their nose towards positive Z.
+   */
+  reversed: boolean;
 }
 
 const loader = new GLTFLoader();
@@ -64,57 +73,120 @@ function mergeBody(body: THREE.Object3D): {
 } {
   const meshes: THREE.Mesh[] = [];
   body.traverse((obj) => {
-    if ((obj as THREE.Mesh).isMesh) meshes.push(obj as THREE.Mesh);
+    const mesh = obj as THREE.Mesh;
+    // the wheels are rebuilt by the game and the driver sits in the seat,
+    // so neither of them belongs to the bodywork
+    if (mesh.isMesh && !isWheel(mesh.name) && !isDriver(mesh.name)) meshes.push(mesh);
   });
   if (!meshes.length) throw new Error('the model has no body');
 
-  // the primitives share their attributes, so the first one provides them
+  // The primitives of the Car Kit share their vertex buffer, so only the
+  // index ranges have to be merged.  The karts of the other kits keep every
+  // part in a buffer of its own, so those have to be concatenated.
   const source = meshes[0];
   const position = source.geometry.getAttribute('position') as THREE.BufferAttribute;
-  const normal = source.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined;
-  const uv = source.geometry.getAttribute('uv') as THREE.BufferAttribute | undefined;
+  const shared = meshes.every(
+    (m) => m.geometry.getAttribute('position') === position,
+  );
 
   const geometry = new THREE.BufferGeometry();
-  geometry.setAttribute('position', position.clone());
-  if (normal) geometry.setAttribute('normal', normal.clone());
-  if (uv) geometry.setAttribute('uv', uv.clone());
-  // the body node carries the offset between the mesh and the ground plane
-  geometry.applyMatrix4(body.matrixWorld);
-
   const indices: number[] = [];
   const materials: THREE.Material[] = [];
   const names: string[] = [];
   const bounds: THREE.Box3[] = [];
   const beltBounds: THREE.Box3[] = [];
-  const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
-  let start = 0;
-  for (const mesh of meshes) {
-    const index = mesh.geometry.getIndex();
-    if (!index) continue;
-    const array = index.array;
-    for (let i = 0; i < array.length; i++) indices.push(array[i]);
-    geometry.addGroup(start, array.length, materials.length);
-    start += array.length;
-    const material = mesh.material as THREE.Material;
-    materials.push(material);
-    names.push(material.name);
-    // the bounds of the group, so the cabin of the model can be found
-    const box = new THREE.Box3();
-    for (let i = 0; i < array.length; i++) {
-      const v = array[i];
-      box.expandByPoint(new THREE.Vector3(pos.getX(v), pos.getY(v), pos.getZ(v)));
+
+  if (shared) {
+    const normal = source.geometry.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    const uv = source.geometry.getAttribute('uv') as THREE.BufferAttribute | undefined;
+    geometry.setAttribute('position', position.clone());
+    if (normal) geometry.setAttribute('normal', normal.clone());
+    if (uv) geometry.setAttribute('uv', uv.clone());
+    // the body node carries the offset between the mesh and the ground plane
+    geometry.applyMatrix4(body.matrixWorld);
+    const pos = geometry.getAttribute('position') as THREE.BufferAttribute;
+    let start = 0;
+    for (const mesh of meshes) {
+      const index = mesh.geometry.getIndex();
+      if (!index) continue;
+      const array = index.array;
+      for (let i = 0; i < array.length; i++) indices.push(array[i]);
+      geometry.addGroup(start, array.length, materials.length);
+      start += array.length;
+      const material = mesh.material as THREE.Material;
+      materials.push(material);
+      names.push(material.name);
+      // the bounds of the group, so the cabin of the model can be found
+      const box = new THREE.Box3();
+      for (let i = 0; i < array.length; i++) {
+        const v = array[i];
+        box.expandByPoint(new THREE.Vector3(pos.getX(v), pos.getY(v), pos.getZ(v)));
+      }
+      bounds.push(box);
+      // the lower half of the group holds the belt line of the car
+      const belt = new THREE.Box3();
+      const limit = box.min.y + (box.max.y - box.min.y) * 0.45;
+      for (let i = 0; i < array.length; i++) {
+        const v = array[i];
+        if (pos.getY(v) > limit) continue;
+        belt.expandByPoint(new THREE.Vector3(pos.getX(v), pos.getY(v), pos.getZ(v)));
+      }
+      beltBounds.push(belt.isEmpty() ? box.clone() : belt);
     }
-    bounds.push(box);
-    // the lower half of the group holds the belt line of the car
-    const belt = new THREE.Box3();
-    const limit = box.min.y + (box.max.y - box.min.y) * 0.45;
-    for (let i = 0; i < array.length; i++) {
-      const v = array[i];
-      if (pos.getY(v) > limit) continue;
-      belt.expandByPoint(new THREE.Vector3(pos.getX(v), pos.getY(v), pos.getZ(v)));
+  } else {
+    // every part keeps its own vertices, so they are copied one after the
+    // other and the indices are moved along
+    const outPos: number[] = [];
+    const outNrm: number[] = [];
+    const outUv: number[] = [];
+    let start = 0;
+    const inverse = new THREE.Matrix4().copy(body.matrixWorld).invert();
+    for (const mesh of meshes) {
+      const geo = mesh.geometry.clone();
+      // the part is placed where it sits inside the body
+      const local = new THREE.Matrix4().multiplyMatrices(inverse, mesh.matrixWorld);
+      geo.applyMatrix4(local);
+      const p = geo.getAttribute('position') as THREE.BufferAttribute;
+      const n = geo.getAttribute('normal') as THREE.BufferAttribute | undefined;
+      const uv = geo.getAttribute('uv') as THREE.BufferAttribute | undefined;
+      const index = geo.getIndex();
+      const count = p.count;
+      for (let i = 0; i < count; i++) {
+        outPos.push(p.getX(i), p.getY(i), p.getZ(i));
+        if (n) outNrm.push(n.getX(i), n.getY(i), n.getZ(i));
+        if (uv) outUv.push(uv.getX(i), uv.getY(i));
+      }
+      const array = index ? index.array : null;
+      const length = array ? array.length : count;
+      for (let i = 0; i < length; i++) {
+        indices.push((array ? array[i] : i) + start);
+      }
+      geometry.addGroup(start, length, materials.length);
+      start += count;
+      const material = mesh.material as THREE.Material;
+      materials.push(material);
+      names.push(material.name);
+      const box = new THREE.Box3();
+      for (let i = 0; i < count; i++) {
+        box.expandByPoint(new THREE.Vector3(p.getX(i), p.getY(i), p.getZ(i)));
+      }
+      bounds.push(box);
+      const belt = new THREE.Box3();
+      const limit = box.min.y + (box.max.y - box.min.y) * 0.45;
+      for (let i = 0; i < count; i++) {
+        if (p.getY(i) > limit) continue;
+        belt.expandByPoint(new THREE.Vector3(p.getX(i), p.getY(i), p.getZ(i)));
+      }
+      beltBounds.push(belt.isEmpty() ? box.clone() : belt);
+      geo.dispose();
     }
-    beltBounds.push(belt.isEmpty() ? box.clone() : belt);
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(outPos, 3));
+    if (outNrm.length) geometry.setAttribute('normal', new THREE.Float32BufferAttribute(outNrm, 3));
+    if (outUv.length) geometry.setAttribute('uv', new THREE.Float32BufferAttribute(outUv, 2));
+    // the body node carries the offset between the mesh and the ground plane
+    geometry.applyMatrix4(body.matrixWorld);
   }
+
   geometry.setIndex(indices);
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
@@ -132,11 +204,48 @@ function measureWheel(node: THREE.Object3D): { radius: number; centre: THREE.Vec
   return { radius, centre };
 }
 
+/** Whether a mesh of a model is one of its wheels. */
+export function isWheel(name: string): boolean {
+  return /^wheel[-_]/i.test(name);
+}
+
+/** Whether a mesh of a model is the driver that sits in it. */
+export function isDriver(name: string): boolean {
+  return /^(character|driver)$/i.test(name);
+}
+
+/**
+ * Finds the body of a model.
+ *
+ * The models of the Car Kit keep the body in a node of its own, but the
+ * karts and the trucks of the other kits build the whole car in one node.
+ */
+function findBody(root: THREE.Object3D): THREE.Object3D | undefined {
+  const named = root.getObjectByName('body');
+  if (named) return named;
+  const meshes: THREE.Mesh[] = [];
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    // the wheels and the driver are not part of the body
+    if (mesh.isMesh && !isWheel(mesh.name) && !isDriver(mesh.name)) {
+      meshes.push(mesh);
+    }
+  });
+  if (!meshes.length) return undefined;
+  if (meshes.length === 1) return meshes[0];
+  // the body of a model with several parts is the group they share
+  let parent = meshes[0].parent;
+  while (parent && parent !== root && !meshes.every((m) => m.parent === parent)) {
+    parent = parent.parent;
+  }
+  return parent ?? meshes[0];
+}
+
 function buildAsset(url: string, gltf: { scene: THREE.Group }): CarAsset {
   const root = gltf.scene;
   root.updateMatrixWorld(true);
 
-  const bodyNode = root.getObjectByName('body');
+  const bodyNode = findBody(root);
   if (!bodyNode) throw new Error(`${url} has no body`);
   const merged = mergeBody(bodyNode);
 
@@ -146,7 +255,7 @@ function buildAsset(url: string, gltf: { scene: THREE.Group }): CarAsset {
 
   const wheelNodes: THREE.Object3D[] = [];
   root.traverse((obj) => {
-    if (/^wheel_/i.test(obj.name)) wheelNodes.push(obj);
+    if (isWheel(obj.name)) wheelNodes.push(obj);
   });
   if (!wheelNodes.length) throw new Error(`${url} has no wheels`);
 
@@ -155,12 +264,27 @@ function buildAsset(url: string, gltf: { scene: THREE.Group }): CarAsset {
   const rear = wheels.filter((_, i) => !/front/i.test(wheelNodes[i].name));
   const frontZ = front.length ? front[0].centre.z : 0;
   const rearZ = rear.length ? rear[0].centre.z : 0;
+  // the nose of a model points towards negative Z, unless it is built the
+  // other way round
+  const reversed = frontZ > rearZ;
   const leftX = wheels.find((_, i) => /left/i.test(wheelNodes[i].name))?.centre.x ?? 0;
   const rightX = wheels.find((_, i) => /right/i.test(wheelNodes[i].name))?.centre.x ?? 0;
+
+  // the driver of a kart is a part of the model that does not deform
+  let driver: CarAsset['driver'];
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !isDriver(mesh.name)) return;
+    const geo = mesh.geometry.clone();
+    geo.applyMatrix4(mesh.matrixWorld);
+    driver = { geometry: geo, material: mesh.material as THREE.Material };
+  });
 
   return {
     url,
     geometry: merged.geometry,
+    driver,
+    reversed,
     groupMaterials: merged.materials,
     groupNames: merged.names,
     groupBounds: merged.bounds,
@@ -195,7 +319,10 @@ export function loadCarAsset(url: string): Promise<CarAsset> {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`could not load ${url}: ${res.status}`);
       const buffer = await res.arrayBuffer();
-      const gltf = await loader.parseAsync(buffer, '');
+      // the folder of the model is the base of the loader, so it can find
+      // the colour map that sits next to the model
+      const base = url.slice(0, url.lastIndexOf('/') + 1);
+      const gltf = await loader.parseAsync(buffer, base);
       return buildAsset(url, gltf);
     })();
     cache.set(url, entry);
@@ -245,12 +372,14 @@ export function fitModel(
 
   // the model is scaled in its own space first (x = width, z = length)
   const scale = new THREE.Matrix4().makeScale(sz, sy, sx);
-  // -90 degrees about Y: the nose of the model ends up pointing along +X
-  const rotate = new THREE.Matrix4().makeRotationY(-Math.PI / 2);
+  // a quarter turn about Y: the nose of the model ends up pointing along +X
+  const turn = asset.reversed ? Math.PI / 2 : -Math.PI / 2;
+  const rotate = new THREE.Matrix4().makeRotationY(turn);
   // the centre of the model ends up on the origin and its floor on the
   // ground clearance of the vehicle
+  const sign = asset.reversed ? -1 : 1;
   const translate = new THREE.Matrix4().makeTranslation(
-    centre.z * sx,
+    sign * centre.z * sx,
     target.floor - asset.floor * sy,
     -centre.x * sz,
   );

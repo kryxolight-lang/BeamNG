@@ -827,6 +827,81 @@ async function main() {
     check('the repaired imported car has no loose panel', model.wrecks.size === 0);
   }
 
+  // ------------------------------------------------- the imported kart
+  console.log('\nthe imported kart');
+  {
+    installDomShim();
+    const kartDef = getVehicle('kart');
+    const glb = readFileSync(join(process.cwd(), 'public', 'models', 'cars', 'kart-oobi.glb'));
+    const asset = await parseCarAsset(
+      'kart-oobi',
+      glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength),
+    );
+    check(
+      'the kart model is read with its own colour map',
+      asset.groupNames.length > 0 && asset.groupMaterials.length === asset.groupNames.length,
+      asset.groupNames.join(', '),
+    );
+
+    const scene = new THREE.Scene();
+    const model = buildCarModel(kartDef, createMaterials(), { asset });
+    scene.add(model.group);
+    model.group.updateMatrixWorld(true);
+
+    const panelIds = [...model.parts.keys()];
+    check(
+      'the kart is cut into the panels of the simulation',
+      ['doorL', 'doorR', 'fenderL', 'fenderR', 'roof'].every((id) => panelIds.includes(id)),
+      panelIds.join(', '),
+    );
+    check(
+      'the kart keeps its driver',
+      !!model.driver,
+      model.driver ? model.driver.name : 'missing',
+    );
+    check('the kart has four wheels', model.wheels.length === 4);
+
+    // the wheels of the model have to sit on the axles of the vehicle
+    const axle = kartDef.wheels.map((w) => ({ x: w.x, z: w.z }));
+    const placed = model.wheels.map((w) => {
+      const p = new THREE.Vector3();
+      w.pivot.getWorldPosition(p);
+      return p;
+    });
+    check(
+      'the wheels of the kart sit on its axles',
+      axle.every((a, i) => Math.abs(placed[i].x - a.x) < 0.35 && Math.abs(placed[i].z - a.z) < 0.35),
+      placed.map((p) => p.toArray().map((v) => v.toFixed(2)).join('/')).join(' '),
+    );
+
+    // and the kart tears apart like every other car
+    const kartSolver = new Solver(kernel);
+    kartSolver.setWorld(world);
+    const kartVehicle = kartSolver.addVehicle(
+      kartDef,
+      'kart',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 0.4, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 120; i++) kartSolver.step(1 / 120);
+    const block = kernel.alloc(model.soft.nodes.length * 3 * 4);
+    applySnapshotToModel(model, kartSolver.buildSnapshot()[0], kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    kartSolver.detachPart(kartVehicle, 'doorL');
+    for (let i = 0; i < 30; i++) kartSolver.step(1 / 120);
+    const loose = kartSolver.buildSnapshot()[0];
+    applySnapshotToModel(model, loose, kernel, block);
+    model.group.updateMatrixWorld(true);
+    check('the kart tears a door off', !!model.wrecks.get('doorL'));
+
+    kartSolver.repair(kartVehicle);
+    applySnapshotToModel(model, kartSolver.buildSnapshot()[0], kernel, block);
+    model.group.updateMatrixWorld(true);
+    check('the repaired kart has no loose panel', model.wrecks.size === 0);
+  }
+
   // ------------------------------------------------- a crash tears panels off
   console.log('\na crash tears the panels off');
   {
@@ -839,8 +914,10 @@ async function main() {
       [world.spawn.position[0], world.spawn.position[1] + 1.2, world.spawn.position[2]],
       world.spawn.heading,
     );
-    // find a barrier and line the car up with it
+    // find a solid barrier and line the car up with it - a ramp would only
+    // be a glancing hit
     const target = crashSolver.colliders
+      .filter((c) => c.kind === 'box' && (c.hy ?? 0) >= 1)
       .map((c) => ({ c, d: Math.hypot(c.x - world.spawn.position[0], c.z - world.spawn.position[2]) }))
       .sort((a, b) => a.d - b.d)[0].c;
     const toTarget = Math.hypot(target.x - world.spawn.position[0], target.z - world.spawn.position[2]);

@@ -47,6 +47,11 @@ export class CameraRig {
     if (mode === 'free') {
       const p = this.camera.position;
       this.state.freePos.copy(p);
+      // the free camera keeps looking in the direction the camera had, so
+      // the photo mode does not turn the view around
+      const dir = this.camera.getWorldDirection(this.tmp);
+      this.state.freeYaw = Math.atan2(dir.x, dir.z);
+      this.state.freePitch = Math.asin(clamp(dir.y, -1, 1));
     }
   }
 

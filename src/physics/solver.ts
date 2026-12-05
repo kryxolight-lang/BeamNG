@@ -486,6 +486,7 @@ export class Solver {
     t.mountainHeight = world.terrainFeatures.mountainHeight;
     t.desertStart = world.terrainFeatures.desertStart;
     t.townZones = world.terrainFeatures.townZones;
+    t.roadCorridor = world.terrainFeatures.roadCorridor;
     t.roads = world.roads.map((r) => ({
       id: r.id,
       width: r.width,

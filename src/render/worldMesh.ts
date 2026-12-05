@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import type { MapDefinition } from '../world/maps';
 import { Terrain, type SurfaceType } from '../world/terrain';
 import type { WorkerCollider, WorkerProp, WorkerWorld } from '../physics/types';
+import type { PropModel } from './propAssets';
 import {
   asphaltTexture,
   concreteTexture,
@@ -51,6 +52,8 @@ export interface WorldViewOptions {
   segments: number;
   shadows: boolean;
   mobile: boolean;
+  /** the models of the scenery, keyed by the name of the prop */
+  propModels?: Map<string, PropModel>;
 }
 
 export class WorldView {
@@ -89,6 +92,10 @@ export class WorldView {
   private buildTerrain(options: WorldViewOptions) {
     const size = this.map.size;
     const seg = options.segments;
+    // The ground beside a road has to stay flat over more than the distance
+    // between two vertices of the mesh, otherwise the coarse mesh covers
+    // the road with the hillside it cuts through.
+    this.terrain.roadCorridor = this.world.terrainFeatures.roadCorridor;
     const geo = new THREE.PlaneGeometry(size, size, seg, seg);
     geo.rotateX(-Math.PI / 2);
     const pos = geo.getAttribute('position') as THREE.BufferAttribute;
@@ -164,8 +171,10 @@ export class WorldView {
         const nx = -dz;
         const nz = dx;
         if (i > 0) travelled += Math.hypot(p[0] - prev[0], p[2] - prev[2]);
-        positions.push(p[0] + nx * half, p[1] + 0.03, p[2] + nz * half);
-        positions.push(p[0] - nx * half, p[1] + 0.03, p[2] - nz * half);
+        // the ribbon lies a little above the ground, so the coarse terrain
+        // mesh never pokes through the surface of the road
+        positions.push(p[0] + nx * half, p[1] + 0.16, p[2] + nz * half);
+        positions.push(p[0] - nx * half, p[1] + 0.16, p[2] - nz * half);
         uvs.push(0, travelled / road.width, 1, travelled / road.width);
       }
       for (let i = 0; i < pts.length - 1; i++) {
@@ -293,6 +302,8 @@ export class WorldView {
     };
 
     for (const p of props) {
+      // a prop with a model of its own is drawn from that model
+      if (p.model) continue;
       const bucket = buckets[p.kind];
       if (!bucket) continue;
       bucket.items.push(p);
@@ -332,7 +343,7 @@ export class WorldView {
 
     // tree trunks
     const trunkGeo = new THREE.CylinderGeometry(0.22, 0.32, 3.4, 6);
-    const trunks = props.filter((p) => p.kind === 'tree');
+    const trunks = props.filter((p) => p.kind === 'tree' && !p.model);
     if (trunks.length) {
       const inst = new THREE.InstancedMesh(trunkGeo, trunkMat, trunks.length);
       inst.castShadow = options.shadows;
@@ -345,6 +356,52 @@ export class WorldView {
       inst.instanceMatrix.needsUpdate = true;
       this.group.add(inst);
       this.disposables.push(trunkGeo);
+    }
+
+    this.buildPropModels(props, options);
+  }
+
+  /**
+   * Draws the props that come from an imported model.
+   *
+   * Every model is drawn with a single instanced mesh, so a forest of a few
+   * hundred trees costs one draw call.
+   */
+  private buildPropModels(props: WorkerProp[], options: WorldViewOptions) {
+    const models = options.propModels;
+    if (!models || !models.size) return;
+    const byModel = new Map<string, WorkerProp[]>();
+    for (const p of props) {
+      if (!p.model) continue;
+      const list = byModel.get(p.model);
+      if (list) list.push(p);
+      else byModel.set(p.model, [p]);
+    }
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    const matrix = new THREE.Matrix4();
+    const up = new THREE.Vector3(0, 1, 0);
+    for (const [name, items] of byModel) {
+      const model = models.get(name);
+      if (!model) continue;
+      const inst = new THREE.InstancedMesh(model.geometry, model.materials, items.length);
+      inst.castShadow = options.shadows;
+      inst.receiveShadow = true;
+      items.forEach((p, i) => {
+        const s = p.scale ?? 1;
+        // the models stand on their own origin, which sits a little below
+        // the ground of the model
+        pos.set(p.x, p.y - model.sink * s, p.z);
+        quat.setFromAxisAngle(up, p.ry);
+        scale.set(s, s, s);
+        matrix.compose(pos, quat, scale);
+        inst.setMatrixAt(i, matrix);
+      });
+      inst.instanceMatrix.needsUpdate = true;
+      inst.computeBoundingSphere();
+      this.group.add(inst);
+      this.disposables.push(model.geometry);
     }
   }
 

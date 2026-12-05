@@ -89,6 +89,15 @@ export class Terrain {
   flat = false;
   /** override the surface type (concrete pads) */
   surfaceOverride: SurfaceType | null = null;
+  /**
+   * How wide the flat ground around a road is.
+   *
+   * The terrain mesh is much coarser than a road, so a narrow cut would be
+   * swallowed by the mesh and the road would disappear under the ground.
+   * The corridor has to be wider than the distance between two vertices of
+   * the mesh, so that the ground beside a road stays flat.
+   */
+  roadCorridor = 7;
 
   constructor(seed = 1337, size = 4096) {
     this.seed = seed;
@@ -225,14 +234,14 @@ export class Terrain {
     const info = this.roadInfo(x, z);
     if (!info.road) return base;
     const halfW = info.road.width * 0.5;
-    const shoulder = halfW + 7;
+    const shoulder = halfW + this.roadCorridor;
     if (info.dist > shoulder) return base;
     if (info.dist <= halfW) {
       // flat road surface (with a tiny crown)
       const crown = (1 - info.dist / halfW) * 0.12;
       return info.y + crown;
     }
-    const t = 1 - (info.dist - halfW) / 7;
+    const t = 1 - (info.dist - halfW) / this.roadCorridor;
     const s = t * t * (3 - 2 * t);
     return base * (1 - s) + (info.y + 0.12) * s;
   }

@@ -4,8 +4,11 @@
 import type { EventBus } from '../core/events';
 import type { QualityTier, SettingsStore } from '../core/settings';
 import { VEHICLES } from '../vehicles/data';
+import { MAP_LIST } from '../world/maps';
 
 export interface MenuEvents {
+  /** the player picked another map */
+  mapChange: [string];
   play: [string];
   garage: [];
   settings: [];
@@ -43,6 +46,8 @@ export class Menus {
   private controlsGrid: HTMLElement;
   private vehicleSelect: HTMLSelectElement;
   private garageVehicleSelect: HTMLSelectElement;
+  private mapSelect: HTMLSelectElement;
+  private mapHint: HTMLElement;
   private preview: HTMLElement;
   private listening = false;
 
@@ -61,9 +66,12 @@ export class Menus {
     this.controlsGrid = document.getElementById('controls-grid')!;
     this.vehicleSelect = document.getElementById('menu-vehicle') as HTMLSelectElement;
     this.garageVehicleSelect = document.getElementById('garage-vehicle') as HTMLSelectElement;
+    this.mapSelect = document.getElementById('menu-map') as HTMLSelectElement;
+    this.mapHint = document.getElementById('map-hint')!;
     this.preview = document.getElementById('vehicle-preview')!;
 
     this.buildVehicleSelects();
+    this.buildMapSelect();
     this.buildSettings();
     this.buildControls();
     this.wireButtons();
@@ -96,6 +104,35 @@ export class Menus {
       this.updatePreview(this.garageVehicleSelect.value);
       this.events.emit('vehicleChange', this.garageVehicleSelect.value);
     });
+  }
+
+  /** Fills the list of the maps the player can drive on. */
+  private buildMapSelect() {
+    this.mapSelect.innerHTML = '';
+    for (const m of MAP_LIST) {
+      const opt = document.createElement('option');
+      opt.value = m.id;
+      opt.textContent = `${m.name} — ${m.location}`;
+      this.mapSelect.append(opt);
+    }
+    const current = localStorage.getItem('beamng.map') ?? MAP_LIST[0].id;
+    this.mapSelect.value = MAP_LIST.some((m) => m.id === current) ? current : MAP_LIST[0].id;
+    this.updateMapHint(this.mapSelect.value);
+    this.mapSelect.addEventListener('change', () => {
+      localStorage.setItem('beamng.map', this.mapSelect.value);
+      this.updateMapHint(this.mapSelect.value);
+      this.events.emit('mapChange', this.mapSelect.value);
+    });
+  }
+
+  /** The map that is picked in the menu. */
+  get selectedMap(): string {
+    return this.mapSelect.value;
+  }
+
+  private updateMapHint(id: string) {
+    const map = MAP_LIST.find((m) => m.id === id);
+    this.mapHint.textContent = map ? map.description : '';
   }
 
   updatePreview(vehicleId: string) {

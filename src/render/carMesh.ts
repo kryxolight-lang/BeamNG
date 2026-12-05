@@ -117,6 +117,8 @@ export interface CarModel {
    * roof of its own and the roof of the profile on top of it.
    */
   parts: Map<string, THREE.Object3D[]>;
+  /** the driver of an imported model, if it comes with one */
+  driver?: THREE.Mesh;
   def: VehicleDef;
   soft: SoftBodyDef;
   /** WASM block holding the rest positions of the soft body lattice */
@@ -392,7 +394,7 @@ function buildImportedBody(
   lights: CarLights,
   body: THREE.Group,
   parts: Map<string, THREE.Object3D[]>,
-): { mesh: THREE.Object3D; tailLamp?: THREE.MeshStandardMaterial } {
+): { mesh: THREE.Object3D; tailLamp?: THREE.MeshStandardMaterial; driver?: THREE.Mesh } {
   const geometry = asset.geometry.clone();
   const fit = fitModel(asset, {
     length: def.length,
@@ -449,10 +451,15 @@ function buildImportedBody(
   const groupMaterials: THREE.Material[] = [];
   let tailLamp: THREE.MeshStandardMaterial | undefined;
 
-  asset.groupNames.forEach((name) => {
+  asset.groupNames.forEach((name, index) => {
     const key = name.toLowerCase();
     let material: THREE.Material;
-    if (key.startsWith('paint')) {
+    // A model that carries its own colour map keeps it, because the colours
+    // of the model are baked into the texture.
+    const source = asset.groupMaterials[index];
+    if (source && (source as THREE.MeshStandardMaterial).map) {
+      material = source.clone();
+    } else if (key.startsWith('paint')) {
       material = materials.paint;
     } else if (key === 'window' || key.startsWith('glass')) {
       material = glass;
@@ -539,7 +546,22 @@ function buildImportedBody(
     body.add(inner);
   }
 
-  return { mesh: shell, tailLamp };
+  // --------------------------------------------------------------- driver ---
+  // The karts of the Car Kit come with a driver.  The driver does not
+  // deform, so it is drawn as a part of its own.
+  let driver: THREE.Mesh | undefined;
+  if (asset.driver) {
+    const geo = asset.driver.geometry.clone();
+    geo.applyMatrix4(matrix);
+    geo.computeBoundingBox();
+    const driverMesh = new THREE.Mesh(geo, asset.driver.material);
+    driverMesh.castShadow = true;
+    driverMesh.name = 'driver';
+    body.add(driverMesh);
+    driver = driverMesh;
+  }
+
+  return { mesh: shell, tailLamp, driver };
 }
 
 /**
@@ -646,6 +668,7 @@ export function buildCarModel(
   const halfW = def.width * 0.5;
   const deckY = def.profile.belt;
   let importedTail: THREE.MeshStandardMaterial | undefined;
+  let driver: THREE.Mesh | undefined;
 
   // An imported model brings its own bodywork, so the procedural shell is
   // only built when there is no model for the vehicle.
@@ -661,6 +684,7 @@ export function buildCarModel(
       parts,
     );
     importedTail = imported.tailLamp;
+    driver = imported.driver;
   } else {
   // ---------------------------------------------------------------- body ----
   const segs = segmentStations(bodyParts);
@@ -1080,6 +1104,7 @@ export function buildCarModel(
     lights,
     materials,
     parts,
+    driver,
     def,
     soft,
     lightsOn: false,

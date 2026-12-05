@@ -3,6 +3,9 @@ Car models in this folder come from the Kenney Car Kit
 godotrecipes/3d_car_sphere and published under the Creative Commons Zero
 (CC0) public domain dedication.
 
+The colour map in the Textures folder belongs to the same kit and carries
+the same CC0 dedication.
+
 Engine, skid and impact samples in ../../audio come from the Kenney
 Starter Kit Racing (https://kenney.nl/assets/starter-kit-racing),
 published under the MIT license.

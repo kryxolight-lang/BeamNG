@@ -1,0 +1,7 @@
+Scenery models in this folder come from the Kenney Fantasy Town Kit
+(https://kenney.nl/assets/fantasy-town-kit), mirrored in the GitHub
+repository basedmaxs/kenney-assets and published under the Creative Commons
+Zero (CC0) public domain dedication.
+
+The colour map in the Textures folder belongs to the same kit and carries
+the same CC0 dedication.
