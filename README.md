@@ -13,8 +13,10 @@ hand-written WebAssembly physics kernel.
 
 - **Soft-body vehicles** — 200-node / 542-beam lattices per car, simulated with a
   hand-authored SIMD WebAssembly kernel. Deformation is real, not a texture swap.
-- **17 vehicles** across 8 classes (sedan, coupe, muscle, SUV, pickup, van, sports,
-  buggy) with per-axle mass distribution, drivetrain layout and damage profiles.
+- **28 vehicles** across 28 classes (sedan, coupe, muscle, rally, sports, pickup,
+  van, bus, truck, go-kart, tractor, police, ambulance ...) with per-axle mass
+  distribution, drivetrain layout and damage profiles.  Twenty-five of them are
+  built from imported models that carry their own bodywork, wheels and driver.
 - **Damage model** — separate damage channels for the engine, radiator, transmission,
   suspension, brakes, steering, fuel tank, lights, windows, roof, and the four corners
   of the body. Damage changes how the car behaves, not just how it looks.
@@ -23,7 +25,8 @@ hand-written WebAssembly physics kernel.
 - **Drivetrain** — torque curve, turbocharger with spool, clutch, automatic or manual
   gearbox, and open / limited-slip / locked differentials with realistic torque limits.
 - **Three maps** — West Coast (10 roads), Crash Test Arena and Industrial District,
-  with road-snapped spawns, traffic and destructible props.
+  with road-snapped spawns, traffic, scenery from the Kenney kits and destructible
+  props.  The player picks the map from the menu and the choice is remembered.
 - **Game modes** — Free Roam, Crash Test Arena, Drift (with combo scoring), Time Trial
   and Challenges.
 - **Garage** — parts, tuning, paint and decals, all persisted locally.
@@ -53,7 +56,7 @@ The browser suite and the screenshot workflow need a production build:
 
 ```bash
 npm run build && npm run preview &
-node scripts/browser/validate.mjs   # 30 checks against the running build
+node scripts/browser/validate.mjs   # 38 checks against the running build
 node scripts/capture.mjs            # refreshes the screenshots in artifacts/
 ```
 
@@ -81,8 +84,9 @@ which is not tracked.
 wasm/kernel.wat        Hand-authored SIMD WebAssembly kernel (nodes, beams, deformation)
 src/physics/           Solver, tyre model, drivetrain, worker protocol, WASM bridge
 src/vehicles/          Soft-body builder, 27-point profiles, vehicle data, garage
-src/world/             Seeded terrain, road carving, maps, scenery
-src/render/            Three.js renderer, vehicle mesh with deformation binding, VFX
+src/world/             Seeded terrain, road carving, maps, scenery placement
+src/render/            Three.js renderer, vehicle mesh with deformation binding,
+                       imported car and scenery loaders, VFX
 src/game/              Cameras, drift scoring, game modes, crash replay
 src/ui/                HUD, menus, garage UI, touch controls
 ```
@@ -124,7 +128,7 @@ The scenery and the vehicle models come from the kits of Kenney
 (https://kenney.nl/assets), which are published under the Creative Commons
 Zero (CC0) public domain dedication:
 
-- **Car Kit** - the karts of the garage and the colour map in
+- **Car Kit** - the karts of the garage, the car models and the colour map in
   `public/models/cars/Textures`
 - **Nature Kit** - the trees, the rocks and the bushes of the maps, in
   `public/models/props/nature`
