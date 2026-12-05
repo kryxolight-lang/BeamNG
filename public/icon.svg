@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#151a22" />
+      <stop offset="1" stop-color="#06070a" />
+    </linearGradient>
+    <linearGradient id="paint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff8b1f" />
+      <stop offset="1" stop-color="#d8341c" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="96" fill="url(#bg)" />
+  <g opacity="0.22" stroke="#39d0ff" stroke-width="2" fill="none">
+    <path d="M40 400 L150 300 L230 340 L330 220 L472 300" />
+    <path d="M40 440 L150 340 L230 380 L330 260 L472 340" />
+  </g>
+  <g transform="translate(0 6)">
+    <path
+      d="M96 300 L128 232 Q140 210 172 208 L340 208 Q372 210 384 232 L416 300 L416 330 Q416 344 402 344 L110 344 Q96 344 96 330 Z"
+      fill="url(#paint)"
+    />
+    <path d="M176 214 L206 158 Q214 146 232 146 L286 146 Q304 146 312 158 L338 214 Z" fill="#0d1118" />
+    <path d="M186 214 L210 168 Q214 160 226 160 L246 160 L246 214 Z" fill="#39d0ff" opacity="0.65" />
+    <path d="M266 160 L286 160 Q298 160 302 168 L326 214 L266 214 Z" fill="#39d0ff" opacity="0.45" />
+    <circle cx="166" cy="344" r="40" fill="#11151c" stroke="#39414d" stroke-width="8" />
+    <circle cx="166" cy="344" r="15" fill="#6b7480" />
+    <circle cx="348" cy="344" r="40" fill="#11151c" stroke="#39414d" stroke-width="8" />
+    <circle cx="348" cy="344" r="15" fill="#6b7480" />
+    <path d="M96 296 L120 268 L146 268 L146 300 Z" fill="#fff3d0" opacity="0.9" />
+    <path d="M392 268 L418 268 L416 300 L392 300 Z" fill="#ff3b2f" opacity="0.9" />
+  </g>
+  <text x="256" y="470" font-family="Helvetica, Arial, sans-serif" font-size="58" font-weight="800" text-anchor="middle" fill="#e9eef5">
+    BEAM<tspan fill="#ff8b1f">NG</tspan>
+  </text>
+</svg>

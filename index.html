@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0b0d11" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta
+      name="description"
+      content="BeamNG Web - browser based soft body driving and crash physics sandbox."
+    />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="./icon-192.png" sizes="192x192" type="image/png" />
+    <link rel="icon" href="./icon-512.png" sizes="512x512" type="image/png" />
+    <link rel="apple-touch-icon" href="./icon-192.png" />
+    <meta name="apple-mobile-web-app-title" content="BeamNG Web" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="BeamNG Web — Soft Body Driving Sandbox" />
+    <meta
+      property="og:description"
+      content="Drive a deformable soft body car, crash it, and watch the physics do the damage — right in your browser."
+    />
+    <meta property="og:image" content="./icon-512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <title>BeamNG Web — Soft Body Driving Sandbox</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="scene"></canvas>
+
+      <!-- ================= HUD ================= -->
+      <div id="hud" class="hidden">
+        <div id="hud-top-left">
+          <div id="objectives" class="panel">
+            <div class="panel-title">Objectives</div>
+            <ul id="objective-list"></ul>
+          </div>
+          <div id="location-label" class="location">West Coast, USA</div>
+        </div>
+
+        <div id="hud-top-right">
+          <canvas id="minimap" width="260" height="260"></canvas>
+          <div id="speed-readout">
+            <span id="speed-value">0</span><span id="speed-unit">km/h</span>
+          </div>
+        </div>
+
+        <div id="drift-panel" class="panel hidden">
+          <div class="drift-score" id="drift-score">0</div>
+          <div class="drift-multiplier" id="drift-multiplier">x1</div>
+          <div class="drift-angle" id="drift-angle">0°</div>
+          <div class="drift-goals" id="drift-goals"></div>
+        </div>
+
+        <div id="hud-bottom-left">
+          <canvas id="damage-diagram" width="210" height="300"></canvas>
+        </div>
+
+        <div id="hud-bottom-right">
+          <canvas id="gauges" width="360" height="230"></canvas>
+          <div id="hud-buttons">
+            <button class="hud-btn" id="btn-engine" title="Engine start / stop">IGN</button>
+            <button class="hud-btn" id="btn-camera" title="Camera">CAM</button>
+            <button class="hud-btn" id="btn-repair" title="Repair">FIX</button>
+            <button class="hud-btn" id="btn-reset" title="Respawn">RSP</button>
+            <button class="hud-btn" id="btn-fullscreen" title="Fullscreen">⛶</button>
+            <button class="hud-btn" id="btn-pause" title="Pause">❚❚</button>
+          </div>
+        </div>
+
+        <div id="notifications"></div>
+        <div id="fps-overlay" class="hidden"></div>
+        <div id="touch-controls" class="hidden"></div>
+      </div>
+
+      <!-- ================= LOADING ================= -->
+      <div id="loading">
+        <div class="loading-inner">
+          <div class="logo">
+            <span class="logo-a">BEAM</span><span class="logo-b">NG</span>
+            <span class="logo-sub">soft body driving sandbox</span>
+          </div>
+          <div class="bar"><div class="bar-fill" id="loading-bar"></div></div>
+          <div class="loading-text" id="loading-text">Booting physics core…</div>
+        </div>
+      </div>
+
+      <!-- ================= MAIN MENU ================= -->
+      <div id="menu" class="overlay hidden">
+        <div class="menu-card">
+          <div class="menu-header">
+            <h1><span class="logo-a">BEAM</span><span class="logo-b">NG</span> <em>Web</em></h1>
+            <p class="tagline">Soft-body driving &amp; crash physics in your browser.</p>
+          </div>
+          <div class="menu-grid">
+            <div class="menu-col">
+              <h3>Play</h3>
+              <button class="menu-btn primary" data-action="play">Free Roam</button>
+              <button class="menu-btn" data-action="play-crash">Crash Test Arena</button>
+              <button class="menu-btn" data-action="play-drift">Drift Mode</button>
+              <button class="menu-btn" data-action="play-trial">Time Trial</button>
+              <button class="menu-btn" data-action="play-challenge">Challenges</button>
+            </div>
+            <div class="menu-col">
+              <h3>Garage</h3>
+              <button class="menu-btn" data-action="garage">Open Garage</button>
+              <button class="menu-btn" data-action="garage-test">Garage &amp; Test Drive</button>
+              <h3>Options</h3>
+              <button class="menu-btn" data-action="settings">Settings</button>
+              <button class="menu-btn" data-action="controls">Controls</button>
+              <button class="menu-btn" data-action="fullscreen">Fullscreen</button>
+            </div>
+            <div class="menu-col">
+              <h3>Vehicle</h3>
+              <select id="menu-vehicle" class="menu-select"></select>
+              <div id="vehicle-preview" class="vehicle-preview">
+                <div class="vp-name">—</div>
+                <div class="vp-class">—</div>
+                <div class="vp-stats"></div>
+              </div>
+              <div class="menu-hint" id="menu-hint"></div>
+            </div>
+          </div>
+          <div class="menu-footer">
+            <span>WASD / arrows drive · Space handbrake · V camera · Esc pause</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= PAUSE ================= -->
+      <div id="pause" class="overlay hidden">
+        <div class="menu-card narrow">
+          <h2>Paused</h2>
+          <button class="menu-btn primary" data-action="resume">Resume</button>
+          <button class="menu-btn" data-action="settings">Settings</button>
+          <button class="menu-btn" data-action="controls">Controls</button>
+          <button class="menu-btn" data-action="garage">Garage</button>
+          <button class="menu-btn" data-action="replay">Replay last crash</button>
+          <button class="menu-btn" data-action="quit">Main menu</button>
+        </div>
+      </div>
+
+      <!-- ================= SETTINGS ================= -->
+      <div id="settings" class="overlay hidden">
+        <div class="menu-card wide">
+          <h2>Settings</h2>
+          <div class="settings-grid" id="settings-grid"></div>
+          <div class="menu-footer">
+            <button class="menu-btn" data-action="settings-close">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= CONTROLS ================= -->
+      <div id="controls" class="overlay hidden">
+        <div class="menu-card wide">
+          <h2>Controls</h2>
+          <div class="controls-grid" id="controls-grid"></div>
+          <div class="menu-footer">
+            <button class="menu-btn" data-action="reset-binds">Reset bindings</button>
+            <button class="menu-btn" data-action="controls-close">Close</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ================= GARAGE ================= -->
+      <div id="garage" class="overlay hidden">
+        <div class="garage-shell">
+          <header class="garage-header">
+            <div class="garage-title">
+              <h2>Garage</h2>
+              <select id="garage-vehicle" class="menu-select"></select>
+            </div>
+            <nav class="garage-tabs">
+              <button class="tab active" data-tab="parts">Parts</button>
+              <button class="tab" data-tab="tune">Tune</button>
+              <button class="tab" data-tab="paint">Paint</button>
+              <button class="tab" data-tab="decals">Decals</button>
+            </nav>
+            <div class="garage-actions">
+              <button class="menu-btn" data-action="garage-test">Test</button>
+              <button class="menu-btn primary" data-action="garage-save">Save</button>
+              <button class="menu-btn" data-action="garage-close">Close</button>
+            </div>
+          </header>
+          <aside class="garage-tree">
+            <input id="garage-search" class="search" type="search" placeholder="Search parts…" />
+            <div id="garage-tree" class="tree"></div>
+            <label class="check"><input type="checkbox" id="garage-show-hidden" /> Show hidden</label>
+            <label class="check"><input type="checkbox" id="garage-highlight" /> Highlight subparts</label>
+          </aside>
+          <main class="garage-content">
+            <div id="garage-panel" class="garage-panel"></div>
+          </main>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
