@@ -149,8 +149,14 @@ export interface WheelState {
   damage: number;
   flat: boolean;
   surface: SurfaceType;
-  /** visual suspension travel */
-  offsetY: number;
+  /**
+   * Height of the wheel centre in the ground referenced frame the vehicle
+   * meshes are built in.  The renderer places the wheel at this height, so
+   * the wheel always sits on the road and moves with the suspension.
+   */
+  axleY: number;
+  /** world height of the contact patch (the road under the tyre) */
+  contactY: number;
 }
 
 export interface DamageState {
@@ -183,6 +189,11 @@ export interface DetachedPartState {
 export interface VehicleSnapshot {
   id: string;
   position: [number, number, number];
+  /**
+   * Height of the rigid body origin above the ground.  The meshes are built
+   * against the ground plane, so the renderer offsets them by this amount.
+   */
+  groundOffset: number;
   quaternion: [number, number, number, number];
   velocity: [number, number, number];
   angular: [number, number, number];
@@ -244,7 +255,16 @@ export interface WorkerFrame {
 
 export type MainToWorker =
   | { type: 'init'; wasmUrl: string }
-  | { type: 'addVehicle'; def: VehicleDef; id: string; player: boolean; position: [number, number, number]; heading: number }
+  | {
+      type: 'addVehicle';
+      def: VehicleDef;
+      id: string;
+      player: boolean;
+      position: [number, number, number];
+      heading: number;
+      /** for traffic: the index of the road the car should follow */
+      aiRoad?: number;
+    }
   | { type: 'removeVehicle'; id: string }
   | { type: 'control'; control: ControlInput }
   | { type: 'setWorld'; world: WorkerWorld }
@@ -300,6 +320,8 @@ export interface WorkerWorld {
 
 export interface WorkerCollider {
   id: string;
+  /** what the collider represents, used to build a readable id */
+  label?: string;
   kind: 'box' | 'cylinder' | 'ramp';
   x: number;
   y: number;

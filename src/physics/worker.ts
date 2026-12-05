@@ -78,7 +78,7 @@ self.onmessage = async (ev: MessageEvent<MainToWorker>) => {
   if (!solver) return;
   switch (msg.type) {
     case 'addVehicle':
-      solver.addVehicle(msg.def, msg.id, msg.player, msg.position, msg.heading);
+      solver.addVehicle(msg.def, msg.id, msg.player, msg.position, msg.heading, msg.aiRoad);
       break;
     case 'removeVehicle':
       solver.removeVehicle(msg.id);

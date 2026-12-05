@@ -647,6 +647,7 @@ function buildScenery(map: MapDefinition, terrain: Terrain): {
           const rx = mx + px * offset * side;
           const rz = mz + pz * offset * side;
           colliders.push({
+            label: 'rail',
             kind: 'box',
             x: rx,
             y: y + 0.55,
@@ -815,7 +816,10 @@ export function buildWorkerWorld(map: MapDefinition): WorkerWorld {
       townZones: map.terrain.townZones,
     },
     roads,
-    colliders: colliders.map((c, i) => ({ ...c, id: `${map.id}-col-${i}` })),
+    colliders: colliders.map((c, i) => ({
+      ...c,
+      id: `${map.id}-${c.label ?? 'col'}-${i}`,
+    })),
     props: props.map((p, i) => ({ ...p, id: `${map.id}-prop-${i}` })),
     spawn: { position: [spawnX, spawnY, spawnZ], heading: spawnHeading },
     wetness: 0,

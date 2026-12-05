@@ -15,7 +15,9 @@
     "three": "^0.187.0"
   },
   "devDependencies": {
+    "@sparticuz/chromium": "^158.0.0",
     "@types/three": "^0.187.0",
+    "puppeteer": "^26.0.0",
     "typescript": "^5.9.3",
     "vite": "^7.1.7",
     "wabt": "^1.0.39"

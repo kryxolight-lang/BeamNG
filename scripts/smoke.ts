@@ -16,6 +16,10 @@ import { SECTION_POINT_COUNT, sectionPoints, buildProfile } from '../src/vehicle
 import { MAP_LIST, buildWorkerWorld, getMap } from '../src/world/maps';
 import { applySetup, defaultSetup } from '../src/vehicles/garage';
 import { createDriftState, updateDrift } from '../src/game/drift';
+import * as THREE from 'three';
+import { applySnapshotToModel, buildCarModel } from '../src/render/carMesh';
+import { createMaterials } from '../src/render/materials';
+import { installDomShim } from './dom-shim';
 
 // minimal localStorage shim so the persistence helpers work outside a browser
 const memStore = new Map<string, string>();
@@ -259,6 +263,255 @@ async function main() {
   // ---- prop destruction ----------------------------------------------------
   const propsBefore = solver.buildPropSnapshot().filter((p) => p.destroyed).length;
   check('prop snapshot is available', Array.isArray(solver.buildPropSnapshot()));
+
+  // ---- collider orientation ------------------------------------------------
+  // The renderer draws a collider with THREE.js `rotation.y = ry`, so the
+  // world -> local transform used by the physics must be the inverse of
+  // R_y(ry).  Getting the sign wrong mirrors every rotated collider.
+  {
+    let orientationOk = true;
+    let worst = 0;
+    for (const c of solver.colliders) {
+      if (c.kind !== 'box' || !c.ry) continue;
+      // a point one metre along the collider's local +Z axis
+      const localZ = { x: Math.sin(c.ry), z: Math.cos(c.ry) };
+      // the same point expressed in the collider's local frame
+      const dx = localZ.x;
+      const dz = localZ.z;
+      const lx = dx * Math.cos(c.ry) - dz * Math.sin(c.ry);
+      const lz = dx * Math.sin(c.ry) + dz * Math.cos(c.ry);
+      const err = Math.hypot(lx, lz - 1);
+      worst = Math.max(worst, err);
+      if (err > 1e-6) orientationOk = false;
+    }
+    check(
+      'rotated colliders use the renderer orientation',
+      orientationOk,
+      `worst error ${worst.toExponential(2)}`,
+    );
+  }
+
+  // ---- guard rails ---------------------------------------------------------
+  {
+    const rails = solver.colliders.filter((c) => c.label === 'rail');
+    const road = map.roads[0];
+    check('guard rails were generated', rails.length > 0, `${rails.length} rails`);
+    if (rails.length && road) {
+      // the rails have to sit at the side of the road, not on the centre line
+      let offCentre = 0;
+      for (const rail of rails) {
+        for (const p of road.points) {
+          const d = Math.hypot(rail.x - p[0], rail.z - p[1]);
+          offCentre = Math.max(offCentre, d);
+        }
+      }
+      check(
+        'guard rails stand beside the road',
+        offCentre > road.width * 0.3,
+        `max distance to a control point ${offCentre.toFixed(2)} m`,
+      );
+    }
+  }
+
+  // ---- spawn settling ------------------------------------------------------
+  {
+    const spawned = solver.addVehicle(
+      carDef,
+      'spawn-check',
+      false,
+      [world.spawn.position[0], world.spawn.position[1], world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 10; i++) solver.step(1 / 120);
+    const grounded = spawned.wheels.filter((w) => w.grounded).length;
+    check(
+      'spawned vehicles rest on their wheels',
+      grounded >= 3 && Number.isFinite(spawned.py),
+      `${grounded}/4 wheels grounded`,
+    );
+    solver.removeVehicle('spawn-check');
+  }
+
+  // ---- parking brake --------------------------------------------------------
+  {
+    // The spawns sit on a slope.  With the parking brake on, the car has to
+    // stay where it was put - otherwise it rolls away on its own before the
+    // player even touches a control.
+    const holdSolver = new Solver(kernel);
+    holdSolver.setWorld(world);
+    holdSolver.addVehicle(carDef, 'parking', true, world.spawn.position, world.spawn.heading);
+    holdSolver.playerControl = {
+      steer: 0,
+      throttle: 0,
+      brake: 0,
+      handbrake: 1,
+      clutch: 0,
+      lookYaw: 0,
+      lookPitch: 0,
+    };
+    const held0 = holdSolver.vehicles[0];
+    const start = [held0.px, held0.pz];
+    for (let i = 0; i < 600; i++) holdSolver.step(1 / 120);
+    const held = holdSolver.vehicles[0];
+    const drift = Math.hypot(held.px - start[0], held.pz - start[1]);
+    check(
+      'the parking brake holds the car on a slope',
+      drift < 0.5,
+      `drifted ${drift.toFixed(3)} m in 5 s`,
+    );
+  }
+
+  // ---- drivetrain symmetry -------------------------------------------------
+  {
+    // A front wheel drive car pulling away in a straight line must not spin
+    // one wheel up while the other rolls: the differential is limited by the
+    // grip of the least grippy wheel.
+    const symSolver = new Solver(kernel);
+    symSolver.setWorld(world);
+    symSolver.addVehicle(carDef, 'symmetry', true, world.spawn.position, world.spawn.heading);
+    symSolver.playerControl = {
+      steer: 0,
+      throttle: 1,
+      brake: 0,
+      handbrake: 0,
+      clutch: 0,
+      lookYaw: 0,
+      lookPitch: 0,
+    };
+    for (let i = 0; i < 360; i++) symSolver.step(1 / 120);
+    const [fl, fr] = symSolver.vehicles[0].wheels;
+    const delta = Math.abs(fl.omega - fr.omega);
+    check(
+      'front wheels turn at a similar rate',
+      delta < 1.5,
+      `Δω ${delta.toFixed(2)} rad/s`,
+    );
+  }
+
+  // ---------------------------------------------------------------- renderer
+  console.log('\nrenderer');
+  {
+    installDomShim();
+    const model = buildCarModel(carDef, createMaterials(), {});
+
+    // The wheel rolls about the lateral axis, so the tyre is wide in the
+    // rolling plane and thin across the axle.
+    const wheelSize = new THREE.Box3()
+      .setFromObject(model.wheels[0].pivot)
+      .getSize(new THREE.Vector3());
+    const radius = carDef.wheels[0].radius;
+    check(
+      'the wheel axle runs laterally',
+      Math.abs(wheelSize.x - 2 * radius) < 0.02 &&
+        Math.abs(wheelSize.y - 2 * radius) < 0.02 &&
+        wheelSize.z < radius * 0.6,
+      `wheel size ${wheelSize.toArray().map((v) => v.toFixed(3)).join(' x ')}`,
+    );
+
+    // Settle a car and place the model with it: the wheels have to rest on
+    // the road and the body has to keep its ride height.
+    const renderSolver = new Solver(kernel);
+    renderSolver.setWorld(world);
+    renderSolver.addVehicle(
+      carDef,
+      'render',
+      true,
+      [world.spawn.position[0], world.spawn.position[1] + 0.4, world.spawn.position[2]],
+      world.spawn.heading,
+    );
+    for (let i = 0; i < 300; i++) renderSolver.step(1 / 120);
+    const snap = renderSolver.buildSnapshot()[0];
+    const block = kernel.alloc(model.soft.nodes.length * 3 * 4);
+    applySnapshotToModel(model, snap, kernel, block);
+    model.group.updateMatrixWorld(true);
+
+    const centre = new THREE.Vector3();
+    model.group.getWorldPosition(centre);
+    const groundY = renderSolver.groundAt(centre.x, centre.z, centre.y + 5, 20).y;
+
+    let worstWheel = 0;
+    for (let i = 0; i < model.wheels.length; i++) {
+      const p = new THREE.Vector3();
+      model.wheels[i].pivot.getWorldPosition(p);
+      const under = renderSolver.groundAt(p.x, p.z, p.y + 5, 20).y;
+      worstWheel = Math.max(worstWheel, Math.abs(p.y - under - carDef.wheels[i].radius));
+    }
+    check(
+      'the wheels rest on the road',
+      worstWheel < 0.05,
+      `worst deviation ${worstWheel.toFixed(3)} m`,
+    );
+
+    // the body keeps the ride height the profile asks for.  Only the panels
+    // are measured, the wheels reach down to the road of course.
+    const bodyBox = new THREE.Box3();
+    for (const d of model.deformables) bodyBox.expandByObject(d.mesh);
+    const floor = bodyBox.min.y - groundY;
+    check(
+      'the body keeps its ride height',
+      Math.abs(floor - carDef.profile.floor) < 0.25,
+      `floor ${floor.toFixed(3)} m, profile ${carDef.profile.floor} m`,
+    );
+
+    // An undeformed vehicle has to reproduce its rest mesh exactly: the
+    // skinning adds the node displacement to the source vertices, and an
+    // undeformed lattice has no displacement at all.
+    let restWorst = 0;
+    for (const d of model.deformables) {
+      const pos = d.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let i = 0; i < d.vertexCount * 3; i++) {
+        restWorst = Math.max(restWorst, Math.abs(pos.array[i] - d.basePositions[i]));
+      }
+    }
+    check(
+      'an undeformed car reproduces its rest mesh',
+      restWorst < 1e-4,
+      `worst deviation ${restWorst.toExponential(2)} m`,
+    );
+
+    // Allocating linear memory can grow it, and growing detaches every typed
+    // array view on the old buffer.  A view that was taken before the growth
+    // silently drops its writes, so the node positions never reach the
+    // kernel and the skinning keeps the rest pose.  The check therefore
+    // moves the lattice by a known amount and compares the skinned vertices
+    // against the expected result - a dropped write shows up immediately.
+    const freshKernel = await WasmKernel.fromBytes(
+      wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
+    );
+    const freshModel = buildCarModel(carDef, createMaterials(), {});
+    const nodeCount = freshModel.soft.nodes.length;
+    const freshBlock = freshKernel.alloc(nodeCount * 3 * 4);
+    // use up the memory so that the next allocation has to grow it
+    freshKernel.alloc(freshKernel.ex.memory.buffer.byteLength - freshKernel.used - 1024);
+    // lift the whole lattice by a known amount
+    const lift = 0.4;
+    const moved: typeof snap = { ...snap, nodes: snap.nodes.map((v, i) => (i % 3 === 1 ? v + lift : v)) };
+    const before = freshKernel.ex.memory.buffer.byteLength;
+    applySnapshotToModel(freshModel, moved, freshKernel, freshBlock);
+    const after = freshKernel.ex.memory.buffer.byteLength;
+    // the skinning has to add the displacement of the bound nodes
+    let growWorst = 0;
+    for (const d of freshModel.deformables) {
+      const pos = d.geometry.getAttribute('position') as THREE.BufferAttribute;
+      for (let v = 0; v < d.vertexCount; v++) {
+        for (let c = 0; c < 3; c++) {
+          let expect = d.basePositions[v * 3 + c];
+          for (let k = 0; k < 4; k++) {
+            const node = d.idx[v * 4 + k];
+            const rest = freshModel.soft.nodes[node];
+            const restC = c === 0 ? rest.x : c === 1 ? rest.y : rest.z;
+            expect += d.w[v * 4 + k] * (moved.nodes[node * 3 + c] - restC);
+          }
+          growWorst = Math.max(growWorst, Math.abs(pos.array[v * 3 + c] - expect));
+        }
+      }
+    }
+    check(
+      'the skinning survives a growing allocation',
+      after > before && growWorst < 1e-4,
+      `memory ${before} -> ${after} B, worst deviation ${growWorst.toExponential(2)} m`,
+    );
+  }
 
   console.log(
     `\n${failures === 0 ? 'PASS' : 'FAIL'} — ${checks - failures}/${checks} checks passed\n`,

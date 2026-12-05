@@ -6,8 +6,14 @@
  * do from the menus ends up here.
  */
 import * as THREE from 'three';
+import './ui/styles.css';
 import { InputManager } from './core/input';
-import { SettingsStore, type CameraMode, type QualityTier } from './core/settings';
+import {
+  QUALITY_LOCK_KEY,
+  SettingsStore,
+  type CameraMode,
+  type QualityTier,
+} from './core/settings';
 import { EventBus } from './core/events';
 import { clamp, clamp01, formatNumber } from './core/math';
 import { PhysicsClient } from './physics/client';
@@ -28,10 +34,9 @@ import { SkidMarks } from './render/effects';
 import { WorldView } from './render/worldMesh';
 import { createMaterials, type MaterialLibrary } from './render/materials';
 import {
+  applySnapshotToModel,
   buildCarModel,
   setCarPaint,
-  updateCarLights,
-  updateCarModel,
   type CarModel,
 } from './render/carMesh';
 import { AudioEngine } from './audio/audio';
@@ -47,6 +52,7 @@ import { buildWorkerWorld, getMap, MAP_LIST } from './world/maps';
 import type { MapDefinition } from './world/maps';
 
 const PLAYER_ID = 'player';
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 type AppState = 'boot' | 'menu' | 'playing' | 'paused' | 'garage' | 'replay' | 'photo';
 
@@ -101,6 +107,8 @@ class Game {
   private hornOn = false;
   private crashCount = 0;
   private distanceDriven = 0;
+  /** The parking brake holds the car until the player takes over. */
+  private parkingHold = true;
   private lastPlayerPos: [number, number, number] = [0, 0, 0];
   private checkpointIndex = 0;
   private timer = 0;
@@ -155,8 +163,15 @@ class Game {
     this.sky = new Sky(this.renderer.renderer);
     this.renderer.scene.add(this.sky.mesh);
     this.renderer.scene.add(this.sky.sun);
+    this.renderer.scene.add(this.sky.sun.target);
     this.renderer.scene.add(this.sky.hemi);
     this.renderer.scene.add(this.sky.ambient);
+    // the shadow map has to match the quality tier - the sky picks the
+    // default size, which is the most expensive one
+    this.sky.setShadowQuality(
+      quality === 'ultra' ? 2048 : quality === 'low' || quality === 'mobile' ? 512 : 1024,
+      this.settings.settings.shadows,
+    );
     this.renderer.scene.environment = this.sky.refreshEnvironment(true) ?? null;
 
     this.particles = new ParticleSystem(this.renderer.scene);
@@ -243,15 +258,12 @@ class Game {
         sfx: s.sfxVolume,
         music: s.musicVolume,
       });
-      this.hud.setUnits(s.units === 'mph' ? 0.621371 : 1, s.units === 'mph' ? 'mph' : 'km/h');
+      this.hud.setUnits(this.settings.speedFactor, this.settings.speedUnit);
       this.cameraRig.setMode(s.cameraMode);
       if (this.touch) this.touch.setEnabled(isTouchDevice() && this.state === 'playing');
       this.menus.refreshControls();
     });
-    this.hud.setUnits(
-      this.settings.settings.units === 'mph' ? 0.621371 : 1,
-      this.settings.settings.units === 'mph' ? 'mph' : 'km/h',
-    );
+    this.hud.setUnits(this.settings.speedFactor, this.settings.speedUnit);
   }
 
   private wireHudButtons() {
@@ -315,6 +327,7 @@ class Game {
           break;
         case 'respawn':
           this.physics.resetVehicle(PLAYER_ID);
+          this.parkingHold = true;
           break;
         case 'repair':
           this.physics.repairVehicle(PLAYER_ID);
@@ -407,6 +420,7 @@ class Game {
     if (paint) setCarPaint(model, paint.color, paint.finish);
     this.physics.tune(PLAYER_ID, setup.tune);
     this.lastPlayerPos = [...spawn.position];
+    this.parkingHold = true;
   }
 
   private spawnTraffic() {
@@ -430,12 +444,15 @@ class Game {
       const idx = Math.floor(Math.random() * (road.points.length - 1));
       const p = road.points[idx];
       const q = road.points[idx + 1];
+      // never spawn traffic on top of the player
+      const spawn = this.world.spawn.position;
+      if (Math.hypot(p[0] - spawn[0], p[2] - spawn[2]) < 30) continue;
       // +X forward body frame: a yaw of h points along (cos h, 0, -sin h)
       const heading = Math.atan2(-(q[2] - p[2]), q[0] - p[0]);
       const def = VEHICLES[Math.floor(Math.random() * VEHICLES.length)];
       const id = `traffic-${i}`;
       const pos: [number, number, number] = [p[0], p[1] + 0.8, p[2]];
-      this.physics.addVehicle(def, id, false, pos, heading);
+      this.physics.addVehicle(def, id, false, pos, heading, i % roads.length);
       const model = buildCarModel(def, this.materials, { mobile: true, kerb: 0 });
       model.group.position.set(pos[0], pos[1], pos[2]);
       this.renderer.scene.add(model.group);
@@ -500,6 +517,11 @@ class Game {
     this.hud.setObjectives(this.objectives);
     this.menus.hideAll();
     this.state = 'playing';
+    // the garage and the pause menu both stop the simulation and capture the
+    // keyboard, so a drive has to take both back - otherwise the car would
+    // not react to the controls after a test drive
+    this.physics.setPaused(false);
+    this.input.uiCaptured = false;
     this.photoMode = false;
     this.cameraRig.setMode(this.settings.settings.cameraMode);
     this.touch.setEnabled(isTouchDevice());
@@ -568,8 +590,8 @@ class Game {
       const paint = setup.paint[0];
       if (paint) setCarPaint(this.playerModel, paint.color, paint.finish);
     }
-    this.physics.tune(PLAYER_ID, setup.tune);
-    // parts change the mass / geometry, so rebuild the car
+    // parts change the mass / geometry, so rebuild the car (which also
+    // re-applies the tuning to the fresh vehicle)
     this.spawnPlayer(vehicleId);
     void def;
   }
@@ -772,14 +794,24 @@ class Game {
     const player = frame?.vehicles.find((v) => v.id === PLAYER_ID) ?? null;
 
     if (this.state === 'playing') {
+      const c = this.input.control;
+      // The car is held with the parking brake until the player touches a
+      // control.  The spawns sit on a slope, and without the parking brake
+      // the car would roll away on its own while nobody is driving yet.
+      if (
+        this.parkingHold &&
+        (c.throttle > 0.02 || c.brake > 0.02 || Math.abs(c.steer) > 0.02 || c.handbrake > 0.5)
+      ) {
+        this.parkingHold = false;
+      }
       this.physics.setControl({
-        steer: this.input.control.steer,
-        throttle: this.input.control.throttle,
-        brake: this.input.control.brake,
-        handbrake: this.input.control.handbrake,
-        clutch: this.input.control.clutch,
-        lookYaw: this.input.control.lookYaw,
-        lookPitch: this.input.control.lookPitch,
+        steer: c.steer,
+        throttle: c.throttle,
+        brake: c.brake,
+        handbrake: this.parkingHold ? 1 : c.handbrake,
+        clutch: c.clutch,
+        lookYaw: c.lookYaw,
+        lookPitch: c.lookPitch,
       });
     } else {
       this.physics.setControl({
@@ -873,8 +905,9 @@ class Game {
     if (this.mode !== 'drift' || this.state !== 'playing' || !player) return;
     const q = player.quaternion;
     const quat = new THREE.Quaternion(q[0], q[1], q[2], q[3]);
-    const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(quat);
-    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(quat);
+    // the body frame is +X forward, +Y up, +Z right
+    const forward = new THREE.Vector3(1, 0, 0).applyQuaternion(quat);
+    const right = new THREE.Vector3(0, 0, 1).applyQuaternion(quat);
     const vel = new THREE.Vector3(player.velocity[0], player.velocity[1], player.velocity[2]);
     const forwardSpeed = vel.dot(forward);
     const lateralSpeed = vel.dot(right);
@@ -937,28 +970,14 @@ class Game {
       for (const snap of frame.vehicles) {
         const model = snap.id === PLAYER_ID ? this.playerModel : this.trafficModels.get(snap.id);
         if (!model) continue;
-        model.group.position.set(snap.position[0], snap.position[1], snap.position[2]);
-        model.group.quaternion.set(
-          snap.quaternion[0],
-          snap.quaternion[1],
-          snap.quaternion[2],
-          snap.quaternion[3],
-        );
         const block = this.nodeBlocks.get(snap.id);
         if (block !== undefined) {
-          updateCarModel(model, snap, this.kernel, block, model.soft.nodes.length);
-        }
-        updateCarLights(model, snap, this.timer);
-        // wheels
-        for (let i = 0; i < model.wheelGroups.length && i < snap.wheels.length; i++) {
-          const w = snap.wheels[i];
-          const g = model.wheelGroups[i];
-          g.rotation.x = w.rotation;
-          if (i < 2) g.rotation.y = w.steerAngle;
-          g.position.y = w.offsetY;
+          applySnapshotToModel(model, snap, this.kernel, block, this.timer);
         }
       }
     }
+
+    this.publishTelemetry(player);
 
     // ---- camera ------------------------------------------------------------
     const mouse = this.input.consumeMouseDelta();
@@ -977,22 +996,30 @@ class Game {
       camInput.up = this.input.isDown('Space') ? 1 : 0;
     }
     this.cameraRig.update(dt, player, camInput);
+    this.renderer.syncCamera(this.cameraRig.camera);
 
     if (this.state === 'garage' || this.state === 'menu') {
       this.showroomSpin += dt * 0.28;
       if (this.playerModel) {
-        this.playerModel.group.rotation.y = this.showroomSpin;
+        // the showroom turntable only exists outside of a drive, so the
+        // quaternion is free to be overwritten.  Writing to `rotation`
+        // instead would fight with the physics quaternion that
+        // applySnapshotToModel() installs every frame.
+        this.playerModel.group.quaternion.setFromAxisAngle(UP_AXIS, this.showroomSpin);
       }
       if (this.state === 'garage' && this.playerModel) {
         const p = this.playerModel.group.position;
         this.cameraRig.state.orbitYaw += dt * 0.12;
         this.cameraRig.camera.lookAt(p.x, p.y + 0.6, p.z);
       }
-    } else if (this.playerModel) {
-      this.playerModel.group.rotation.y = 0;
     }
 
     // ---- sky ---------------------------------------------------------------
+    // the sun follows the player so that the shadow frustum always covers
+    // the car, no matter how far it has driven away from the origin
+    this.sky.setSunFocus(
+      player && this.playerModel ? this.playerModel.group.position : this.cameraRig.camera.position,
+    );
     this.sky.update(dt, this.cameraRig.camera.position);
     const env = this.sky.refreshEnvironment();
     if (env) this.renderer.scene.environment = env;
@@ -1022,6 +1049,12 @@ class Game {
         hazards: !!this.playerModel?.hazards,
       };
       this.hud.update(dt, snapshotToHud(player, flags, 1), this.mode === 'drift' ? this.drift : null);
+      this.hud.drawMinimap(
+        player.position,
+        headingOf(player.quaternion),
+        this.trafficPositions(),
+        1,
+      );
     }
     this.hud.setFps(
       this.settings.settings.showFps
@@ -1048,18 +1081,75 @@ class Game {
     }
   }
 
+  /**
+   * Publishes the state of the car on `window.beamng`.
+   *
+   * This is a public, read only telemetry API: it is used by the automated
+   * browser checks and it lets anybody hook the game up to an external
+   * logger without patching the source.
+   */
+  private telemetryFrames = 0;
+
+  private publishTelemetry(player: VehicleSnapshot | null) {
+    const wheels: {
+      x: number;
+      y: number;
+      z: number;
+      radius: number;
+      grounded: boolean;
+      contactY: number;
+      steerAngle: number;
+      spin: number;
+    }[] = [];
+    if (player && this.playerModel) {
+      const p = new THREE.Vector3();
+      for (let i = 0; i < this.playerModel.wheels.length && i < player.wheels.length; i++) {
+        this.playerModel.wheels[i].pivot.getWorldPosition(p);
+        wheels.push({
+          x: p.x,
+          y: p.y,
+          z: p.z,
+          radius: this.playerModel.def.wheels[i].radius,
+          grounded: player.wheels[i].grounded,
+          contactY: player.wheels[i].contactY,
+          steerAngle: player.wheels[i].steerAngle,
+          spin: player.wheels[i].rotation,
+        });
+      }
+    }
+    // the heading the car is actually drawn with - it has to agree with the
+    // heading the solver reports, otherwise the car would drive sideways
+    let bodyHeading = 0;
+    if (this.playerModel) {
+      const q = this.playerModel.group.quaternion;
+      bodyHeading = headingOf([q.x, q.y, q.z, q.w]);
+    }
+    this.telemetryFrames++;
+    (window as unknown as { beamng?: unknown }).beamng = {
+      frame: this.telemetryFrames,
+      hasPlayer: !!player,
+      heading: player ? headingOf(player.quaternion) : 0,
+      bodyHeading,
+      speed: player?.speed ?? 0,
+      position: player ? [...player.position] : [0, 0, 0],
+      groundOffset: player?.groundOffset ?? 0,
+      wheels,
+    };
+  }
+
   private updateWheelEffects(player: VehicleSnapshot) {
     const model = this.playerModel;
     if (!model) return;
     const q = new THREE.Quaternion(...player.quaternion);
-    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
-    for (let i = 0; i < player.wheels.length && i < model.wheelGroups.length; i++) {
+    // the body frame is +X forward, +Y up, +Z right
+    const right = new THREE.Vector3(0, 0, 1).applyQuaternion(q);
+    for (let i = 0; i < player.wheels.length && i < model.wheels.length; i++) {
       const w = player.wheels[i];
       if (!w.grounded) {
         this.skidMarks.breakTrail(`${PLAYER_ID}-${i}`);
         continue;
       }
-      const g = model.wheelGroups[i];
+      const g = model.wheels[i].pivot;
       const world = new THREE.Vector3();
       g.getWorldPosition(world);
       const strength = clamp01(w.slip * 1.4) * clamp01(player.speed / 6);
@@ -1086,7 +1176,7 @@ class Game {
     const d = player.damage;
     const pos = new THREE.Vector3(...player.position);
     const q = new THREE.Quaternion(...player.quaternion);
-    const front = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+    const front = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
     const enginePos = pos.clone().addScaledVector(front, 1.1).add(new THREE.Vector3(0, 0.5, 0));
 
     // coolant / oil smoke from a damaged engine
@@ -1127,6 +1217,29 @@ class Game {
       );
     }
   }
+  /** World positions of every other vehicle on the map, for the minimap. */
+  private trafficPositions(): { position: [number, number, number] }[] {
+    const frame = this.latestFrame;
+    if (!frame) return [];
+    const out: { position: [number, number, number] }[] = [];
+    for (const v of frame.vehicles) {
+      if (v.id === PLAYER_ID) continue;
+      out.push({ position: v.position });
+    }
+    return out;
+  }
+}
+
+/**
+ * Heading of a snapshot quaternion, in the convention the minimap uses: the
+ * arrow points along the direction of travel, with 0 pointing up the screen.
+ */
+function headingOf(q: [number, number, number, number]) {
+  const [qx, qy, qz, qw] = q;
+  // the body frame is +X forward, +Y up, +Z right
+  const forwardX = 1 - 2 * (qy * qy + qz * qz);
+  const forwardZ = 2 * (qx * qz - qw * qy);
+  return Math.atan2(forwardX, -forwardZ);
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,7 +1252,8 @@ if (params.has('quality')) {
   if (['ultra', 'high', 'medium', 'low', 'mobile'].includes(q)) {
     game.settings.update({ quality: q });
   }
-} else if (!localStorage.getItem('beamng.quality.auto')) {
+} else if (!localStorage.getItem(QUALITY_LOCK_KEY)) {
+  // no tier was picked by hand yet, so the hardware decides
   game.settings.update({ quality: detectQuality() });
 }
 

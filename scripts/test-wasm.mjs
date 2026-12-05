@@ -94,16 +94,29 @@ const BOUT = BEAM + NB * 15 * 4;
 }
 
 // =========================== mesh skinning ================================
+// Linear blend skinning keeps the rest pose of the vertex and applies the
+// weighted node displacement on top of it.
 {
   const n = 4;
-  const nodePos = 12288, src = 12352, idxAttr = 12416, wAttr = 12544, dst = 12672;
-  putF(nodePos + 4, 5); putF(nodePos + n * 4 + 4, 6); putF(nodePos + n * 8 + 4, 7); // node1 = (5,6,7)
+  const nodePos = 12288, nodeRest = 12352, src = 12416, idxAttr = 12448, wAttr = 12480, dst = 12512;
+  // node 1 rests at (1,2,3) and is displaced to (5,6,7) -> offset (4,4,4)
+  putF(nodeRest + 4, 1); putF(nodeRest + n * 4 + 4, 2); putF(nodeRest + n * 8 + 4, 3);
+  putF(nodePos + 4, 5); putF(nodePos + n * 4 + 4, 6); putF(nodePos + n * 8 + 4, 7);
+  // the vertex rests at (0.5, 0.5, 0.5) and is fully bound to node 1
+  putF(src + 0, 0.5); putF(src + 4, 0.5); putF(src + 8, 0.5);
   putI(idxAttr + 0, 1); putI(idxAttr + 4, 0); putI(idxAttr + 8, 0); putI(idxAttr + 12, 0);
   putF(wAttr + 0, 1); putF(wAttr + 4, 0); putF(wAttr + 8, 0); putF(wAttr + 12, 0);
-  ex.skinMesh(1, src, idxAttr, wAttr, dst, nodePos, n);
-  approx(getF(dst + 0), 5, 1e-5, 'skinned x');
-  approx(getF(dst + 4), 6, 1e-5, 'skinned y');
-  approx(getF(dst + 8), 7, 1e-5, 'skinned z');
+  ex.skinMesh(1, src, idxAttr, wAttr, dst, nodePos, nodeRest, n);
+  approx(getF(dst + 0), 4.5, 1e-5, 'skinned x keeps the rest pose');
+  approx(getF(dst + 4), 4.5, 1e-5, 'skinned y keeps the rest pose');
+  approx(getF(dst + 8), 4.5, 1e-5, 'skinned z keeps the rest pose');
+
+  // an undeformed lattice must reproduce the rest pose exactly
+  putF(nodePos + 4, 1); putF(nodePos + n * 4 + 4, 2); putF(nodePos + n * 8 + 4, 3);
+  ex.skinMesh(1, src, idxAttr, wAttr, dst, nodePos, nodeRest, n);
+  approx(getF(dst + 0), 0.5, 1e-5, 'undeformed lattice preserves x');
+  approx(getF(dst + 4), 0.5, 1e-5, 'undeformed lattice preserves y');
+  approx(getF(dst + 8), 0.5, 1e-5, 'undeformed lattice preserves z');
 }
 
 // =========================== vertex normals ================================

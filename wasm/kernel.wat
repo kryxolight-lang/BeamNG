@@ -384,36 +384,40 @@
   )
 
   ;; -------------------------------------------------------------------------
-  ;; skinMesh : deform mesh vertices by node influences (SIMD over 4 vertices)
-  ;;   vcount   vertex count (multiple of 4)
+  ;; skinMesh : linear blend skinning of the body mesh
+  ;;   vcount   vertex count
   ;;   src      source positions (AoS xyz) - rest pose
   ;;   idxAttr  i32x4 per vertex node indices
   ;;   wAttr    f32x4 per vertex node weights
   ;;   dst      destination positions (AoS xyz)
-  ;;   nodePos  node block (SoA) deformed local positions
+  ;;   nodePos  node block (SoA x,y,z) deformed local positions
+  ;;   nodeRest node block (SoA x,y,z) rest positions of the same nodes
   ;;   n        node count
+  ;;
+  ;; The classic linear blend formula is
+  ;;     p' = sum_i w_i * (p + (node_i - nodeRest_i))
+  ;;         = p + sum_i w_i * (node_i - nodeRest_i)
+  ;; so the rest pose of the vertex is preserved and only the node
+  ;; displacement is applied.  The rest node positions are therefore
+  ;; required - without them the mesh would collapse onto the lattice.
   ;; -------------------------------------------------------------------------
   (func (export "skinMesh")
-    ;; Deform mesh vertices by node influences.
-    ;; Per vertex: 4 influences, each (nodeIndex, weight).
-    ;;   src      source positions (AoS xyz) - rest pose
-    ;;   idxAttr  i32x4 per vertex node indices
-    ;;   wAttr    f32x4 per vertex node weights
-    ;;   dst      destination positions (AoS xyz)
-    ;;   nodePos  node block (SoA x,y,z) deformed local positions
-    ;;   n        node count
     (param $vcount i32) (param $src i32) (param $idxAttr i32) (param $wAttr i32)
-    (param $dst i32) (param $nodePos i32) (param $n i32)
+    (param $dst i32) (param $nodePos i32) (param $nodeRest i32) (param $n i32)
     (local $i i32) (local $vi i32) (local $vo i32) (local $k i32)
     (local $jx i32) (local $w f32)
     (local $px f32) (local $py f32) (local $pz f32)
     (local $wsum f32)
     (local $nx i32) (local $ny i32) (local $nz i32)
+    (local $rx i32) (local $ry i32) (local $rz i32)
     (local $ib i32) (local $wb i32)
 
     (local.set $nx (local.get $nodePos))
     (local.set $ny (i32.add (local.get $nodePos) (i32.mul (local.get $n) (i32.const 4))))
     (local.set $nz (i32.add (local.get $nodePos) (i32.mul (local.get $n) (i32.const 8))))
+    (local.set $rx (local.get $nodeRest))
+    (local.set $ry (i32.add (local.get $nodeRest) (i32.mul (local.get $n) (i32.const 4))))
+    (local.set $rz (i32.add (local.get $nodeRest) (i32.mul (local.get $n) (i32.const 8))))
 
     (local.set $i (i32.const 0))
     (block $done (loop $lp
@@ -433,20 +437,40 @@
         (br_if $kd (i32.ge_u (local.get $k) (i32.const 4)))
         (local.set $jx (i32.load (i32.add (local.get $ib) (i32.mul (local.get $k) (i32.const 4)))))
         (local.set $w  (f32.load (i32.add (local.get $wb) (i32.mul (local.get $k) (i32.const 4)))))
+        ;; node displacement (deformed - rest)
         (local.set $px (f32.add (local.get $px)
-          (f32.mul (local.get $w) (f32.load (i32.add (local.get $nx) (i32.mul (local.get $jx) (i32.const 4)))))))
+          (f32.mul (local.get $w)
+            (f32.sub
+              (f32.load (i32.add (local.get $nx) (i32.mul (local.get $jx) (i32.const 4))))
+              (f32.load (i32.add (local.get $rx) (i32.mul (local.get $jx) (i32.const 4))))))))
         (local.set $py (f32.add (local.get $py)
-          (f32.mul (local.get $w) (f32.load (i32.add (local.get $ny) (i32.mul (local.get $jx) (i32.const 4)))))))
+          (f32.mul (local.get $w)
+            (f32.sub
+              (f32.load (i32.add (local.get $ny) (i32.mul (local.get $jx) (i32.const 4))))
+              (f32.load (i32.add (local.get $ry) (i32.mul (local.get $jx) (i32.const 4))))))))
         (local.set $pz (f32.add (local.get $pz)
-          (f32.mul (local.get $w) (f32.load (i32.add (local.get $nz) (i32.mul (local.get $jx) (i32.const 4)))))))
+          (f32.mul (local.get $w)
+            (f32.sub
+              (f32.load (i32.add (local.get $nz) (i32.mul (local.get $jx) (i32.const 4))))
+              (f32.load (i32.add (local.get $rz) (i32.mul (local.get $jx) (i32.const 4))))))))
         (local.set $wsum (f32.add (local.get $wsum) (local.get $w)))
         (local.set $k (i32.add (local.get $k) (i32.const 1)))
         (br $kl)))
 
       (local.set $wsum (f32.max (local.get $wsum) (f32.const 0.00001)))
-      (f32.store offset=0 (i32.add (local.get $dst) (local.get $vo)) (f32.div (local.get $px) (local.get $wsum)))
-      (f32.store offset=4 (i32.add (local.get $dst) (local.get $vo)) (f32.div (local.get $py) (local.get $wsum)))
-      (f32.store offset=8 (i32.add (local.get $dst) (local.get $vo)) (f32.div (local.get $pz) (local.get $wsum)))
+      ;; rest position of the vertex + the weighted node displacement
+      (f32.store offset=0 (i32.add (local.get $dst) (local.get $vo))
+        (f32.add
+          (f32.load (i32.add (local.get $src) (local.get $vo)))
+          (f32.div (local.get $px) (local.get $wsum))))
+      (f32.store offset=4 (i32.add (local.get $dst) (local.get $vo))
+        (f32.add
+          (f32.load offset=4 (i32.add (local.get $src) (local.get $vo)))
+          (f32.div (local.get $py) (local.get $wsum))))
+      (f32.store offset=8 (i32.add (local.get $dst) (local.get $vo))
+        (f32.add
+          (f32.load offset=8 (i32.add (local.get $src) (local.get $vo)))
+          (f32.div (local.get $pz) (local.get $wsum))))
 
       (local.set $i (i32.add (local.get $i) (i32.const 1)))
       (br $lp)))

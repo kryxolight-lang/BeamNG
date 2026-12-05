@@ -46,6 +46,7 @@ export interface WasmExports {
     wAttr: number,
     dst: number,
     nodePos: number,
+    nodeRest: number,
     n: number,
   ): void;
   computeNormals(
@@ -85,7 +86,17 @@ export class WasmKernel {
     return k;
   }
 
-  /** Allocate `bytes` of linear memory, returns the byte offset. */
+  /** Number of bytes handed out so far. */
+  get used(): number {
+    return this.cursor;
+  }
+
+  /**
+   * Allocate `bytes` of linear memory, returns the byte offset.
+   *
+   * Growing the memory detaches every typed array view that was taken on the
+   * old buffer, so views have to be fetched again after an allocation.
+   */
   alloc(bytes: number): number {
     const need = this.cursor + bytes + 16;
     const have = this.ex.memory.buffer.byteLength;

@@ -175,6 +175,21 @@ export class RenderEngine {
     return this.fps;
   }
 
+  /**
+   * Copies the transform of the camera that drives the game (the camera rig)
+   * onto the camera that is actually used for rendering.  The rig owns the
+   * framing - chase, hood, cockpit, orbit and the free cam - so the render
+   * camera has to follow it exactly.
+   */
+  syncCamera(source: THREE.PerspectiveCamera) {
+    this.camera.position.copy(source.position);
+    this.camera.quaternion.copy(source.quaternion);
+    if (this.camera.fov !== source.fov) {
+      this.camera.fov = source.fov;
+      this.camera.updateProjectionMatrix();
+    }
+  }
+
   render() {
     if (this.composer) this.composer.render();
     else this.renderer.render(this.scene, this.camera);

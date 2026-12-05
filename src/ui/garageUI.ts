@@ -83,6 +83,9 @@ export class GarageUI {
         if (action === 'garage-close') this.callbacks.onClose();
       });
     }
+
+    this.renderTree();
+    this.renderPanel();
   }
 
   setVehicle(vehicle: VehicleDef, setup: GarageSetup) {

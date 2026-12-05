@@ -74,7 +74,8 @@ export class CameraRig {
     }
     const pos = this.tmp.set(car.position[0], car.position[1], car.position[2]);
     const q = new THREE.Quaternion(car.quaternion[0], car.quaternion[1], car.quaternion[2], car.quaternion[3]);
-    const forward = this.tmp2.set(0, 0, -1).applyQuaternion(q);
+    // the body frame is +X forward, +Y up, +Z right
+    const forward = this.tmp2.set(1, 0, 0).applyQuaternion(q);
 
     switch (this.state.mode) {
       case 'chase':
@@ -86,22 +87,22 @@ export class CameraRig {
       case 'hood': {
         const hood = new THREE.Vector3(0, 0.62, 0).applyQuaternion(q).add(pos);
         this.camera.position.copy(hood);
-        const look = new THREE.Vector3(0, 0.35, -14).applyQuaternion(q).add(pos);
+        const look = new THREE.Vector3(14, 0.35, 0).applyQuaternion(q).add(pos);
         this.camera.lookAt(look);
         break;
       }
       case 'bumper': {
         const nose = new THREE.Vector3(0, 0.28, 0).applyQuaternion(q).add(pos);
-        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(q);
+        const fwd = new THREE.Vector3(1, 0, 0).applyQuaternion(q);
         this.camera.position.copy(nose).addScaledVector(fwd, 1.6);
-        const look = new THREE.Vector3(0, 0.1, -20).applyQuaternion(q).add(pos);
+        const look = new THREE.Vector3(20, 0.1, 0).applyQuaternion(q).add(pos);
         this.camera.lookAt(look);
         break;
       }
       case 'cockpit': {
         const seat = new THREE.Vector3(-0.35, 0.86, -0.32).applyQuaternion(q).add(pos);
         this.camera.position.copy(seat);
-        const look = new THREE.Vector3(-0.2, 0.72, -12).applyQuaternion(q).add(pos);
+        const look = new THREE.Vector3(12, 0.72, 0).applyQuaternion(q).add(pos);
         this.camera.lookAt(look);
         break;
       }
@@ -146,7 +147,7 @@ export class CameraRig {
     // use a blend of the car heading and its velocity direction so drifts look good
     const dir = forward.clone();
     dir.y = 0;
-    if (dir.lengthSq() < 1e-5) dir.set(0, 0, -1);
+    if (dir.lengthSq() < 1e-5) dir.set(1, 0, 0);
     dir.normalize();
     const desired = pos
       .clone()

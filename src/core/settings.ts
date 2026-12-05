@@ -72,6 +72,12 @@ export const DEFAULT_KEYBINDS: Record<string, string[]> = {
 };
 
 const STORAGE_KEY = 'beamng-web.settings.v1';
+/**
+ * Marker that remembers that the player picked the quality tier by hand.
+ * As long as it is set the automatic detection does not overwrite the
+ * choice on the next visit.
+ */
+export const QUALITY_LOCK_KEY = 'beamng.quality.auto';
 
 export class SettingsStore extends EventBus<{ change: [Settings] }> {
   settings: Settings;
@@ -138,6 +144,27 @@ export class SettingsStore extends EventBus<{ change: [Settings] }> {
     this.emit('change', this.settings);
   }
 
+  /**
+   * Remembers that the quality tier was chosen by hand.  The automatic
+   * detection then leaves the tier alone on the next visit.
+   */
+  lockQuality() {
+    try {
+      localStorage.setItem(QUALITY_LOCK_KEY, 'manual');
+    } catch (err) {
+      console.warn('[settings] could not remember the quality tier', err);
+    }
+  }
+
+  /** Lets the automatic detection pick the tier again on the next visit. */
+  unlockQuality() {
+    try {
+      localStorage.removeItem(QUALITY_LOCK_KEY);
+    } catch (err) {
+      console.warn('[settings] could not release the quality tier', err);
+    }
+  }
+
   setKeybind(action: string, keys: string[]) {
     this.settings.keybinds = { ...this.settings.keybinds, [action]: keys };
     this.save();
@@ -150,9 +177,12 @@ export class SettingsStore extends EventBus<{ change: [Settings] }> {
     this.emit('change', this.settings);
   }
 
-  /** km/h <-> mph conversion helpers */
+  /**
+   * Multiplier that converts the simulation speed (m/s) into the unit the
+   * player selected.  1 m/s is 3.6 km/h and 2.2369 mph.
+   */
   get speedFactor() {
-    return this.settings.units === 'mph' ? 0.621371 : 1;
+    return this.settings.units === 'mph' ? 3.6 * 0.621371 : 3.6;
   }
   get speedUnit() {
     return this.settings.units === 'mph' ? 'mph' : 'km/h';

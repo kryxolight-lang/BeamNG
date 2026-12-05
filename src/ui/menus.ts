@@ -233,9 +233,16 @@ export class Menus {
         { value: 'low', label: 'Low' },
         { value: 'mobile', label: 'Mobile' },
       ],
-      (v) => this.settings.update({ quality: v }),
+      (v) => {
+        this.settings.update({ quality: v });
+        this.settings.lockQuality();
+      },
     );
-    toggle('Auto quality', s.autoQuality, (v) => this.settings.update({ autoQuality: v }));
+    toggle('Auto quality', s.autoQuality, (v) => {
+      this.settings.update({ autoQuality: v });
+      // with the automatic quality on, the tier belongs to the game again
+      if (v) this.settings.unlockQuality();
+    });
     slider('Resolution', s.resolutionScale, 0.5, 1, 0.05, (v) => `${Math.round(v * 100)}%`, (v) =>
       this.settings.update({ resolutionScale: v }),
     );

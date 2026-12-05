@@ -269,20 +269,8 @@ export function applySetup(def: VehicleDef, setup: GarageSetup): VehicleDef {
     if (category === 'transmission') clone.parts.transmission = part.id;
   }
 
-  // tuning
-  const t = setup.tune;
-  for (const w of clone.wheels) {
-    w.stiffness *= t.suspensionStiffness;
-    w.damping *= Math.sqrt(t.suspensionStiffness);
-    w.grip *= 0.85 + t.tirePressure * 0.09;
-  }
-  clone.gearbox.final *= t.finalDrive;
-  clone.gearbox.ratios = clone.gearbox.ratios.map((r) => 1 / (1 + (1 - r) * (t.gearSpacing - 1)));
-  clone.brakeTorque *= 1;
-  clone.downforce *= t.downforce;
-  if (clone.engine.turbo) clone.engine.turbo.boost *= t.turboBoost;
-  for (const w of clone.wheels) {
-    w.z += w.z > 0 ? t.rideHeight * 0.05 : -t.rideHeight * 0.05;
-  }
+  // The tuning itself is applied by the physics solver (`Solver.tuneVehicle`),
+  // which owns the authoritative values.  Applying it here as well would
+  // apply every multiplier twice.
   return clone;
 }

@@ -125,6 +125,8 @@ export class Sky {
   private envScene = new THREE.Scene();
   private envSky: THREE.Mesh;
   private lastEnvTime = -99;
+  /** The point the sun and its shadow frustum are anchored to. */
+  private sunFocus = new THREE.Vector3();
 
   constructor(private renderer: THREE.WebGLRenderer) {
     this.material = new THREE.ShaderMaterial({
@@ -216,7 +218,7 @@ export class Sky {
     u.uNight.value = night;
     u.uCloudiness.value = this.state.cloudiness;
 
-    this.sun.position.copy(dir).multiplyScalar(160);
+    this.sun.position.copy(this.sunFocus).addScaledVector(dir, 160);
     this.sun.color.copy(sunCol);
     this.sun.intensity = 0.35 + day * 3.1;
     this.hemi.intensity = 0.28 + day * 1.15;
@@ -238,6 +240,23 @@ export class Sky {
     this.mesh.position.copy(cameraPos);
     this.envSky.position.copy(cameraPos);
     this.applyTime();
+  }
+
+  /**
+   * Moves the sun and its shadow frustum to a point in the world.
+   *
+   * The world is several kilometres wide, so a sun that is anchored to the
+   * origin only ever casts shadows onto the area around the origin.  The
+   * light therefore follows the player: the direction stays the same, only
+   * the anchor moves.
+   */
+  setSunFocus(point: THREE.Vector3) {
+    this.sunFocus.copy(point);
+    const dir = this.sunDirection();
+    this.sun.target.position.copy(point);
+    this.sun.target.updateMatrixWorld();
+    this.sun.position.copy(point).addScaledVector(dir, 160);
+    this.sun.updateMatrixWorld();
   }
 
   /** (Re)build the environment map used for reflections. */

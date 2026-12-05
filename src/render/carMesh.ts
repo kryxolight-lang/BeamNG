@@ -14,6 +14,7 @@ import * as THREE from 'three';
 import type { VehicleDef, VehicleSnapshot } from '../physics/types';
 import type { WasmKernel } from '../physics/wasm';
 import { buildSoftBody, type SoftBodyDef } from '../vehicles/softbody';
+import { bodyGroundOffset } from '../vehicles/frame';
 import {
   SECTION_POINT_COUNT,
   sectionPoints,
@@ -57,15 +58,26 @@ export interface CarLights {
   headlightSpots: THREE.SpotLight[];
 }
 
+export interface CarWheel {
+  /** steering pivot, placed at the suspension mount */
+  pivot: THREE.Group;
+  /** rolling pivot, spins about the lateral axle */
+  spin: THREE.Group;
+}
+
 export interface CarModel {
   group: THREE.Group;
-  wheelGroups: THREE.Group[];
+  /** ground referenced meshes, offset below the rigid body origin */
+  body: THREE.Group;
+  wheels: CarWheel[];
   deformables: DeformableMesh[];
   lights: CarLights;
   materials: MaterialLibrary;
   parts: Map<string, THREE.Object3D>;
   def: VehicleDef;
   soft: SoftBodyDef;
+  /** WASM block holding the rest positions of the soft body lattice */
+  restBlock?: number;
   /** headlight / brake light state */
   lightsOn: boolean;
   highBeam: boolean;
@@ -250,20 +262,22 @@ function makeWheel(def: VehicleDef, materials: MaterialLibrary, index: number): 
   rim.castShadow = true;
   group.add(rim);
 
-  // spokes
+  // spokes.  The wheel rolls about the lateral Z axis, so the spokes lie in
+  // the XY plane: the box is long in the radial direction, wide in the
+  // tangential one and thin along the axle.
   const spokeCount = 5;
   for (let i = 0; i < spokeCount; i++) {
+    const angle = (i / spokeCount) * Math.PI * 2;
     const spoke = new THREE.Mesh(
-      new THREE.BoxGeometry(rimR * 0.92, width * 0.34, rimR * 0.26),
+      new THREE.BoxGeometry(rimR * 0.92, rimR * 0.26, width * 0.34),
       materials.rim,
     );
-    spoke.rotation.z = (i / spokeCount) * Math.PI * 2;
+    spoke.rotation.z = angle;
     spoke.position.set(
-      Math.cos(spoke.rotation.z) * rimR * 0.42,
+      Math.cos(angle) * rimR * 0.42,
+      Math.sin(angle) * rimR * 0.42,
       0,
-      Math.sin(spoke.rotation.z) * rimR * 0.42,
     );
-    spoke.rotation.x = Math.PI / 2;
     group.add(spoke);
   }
   // hub
@@ -282,7 +296,7 @@ function makeWheel(def: VehicleDef, materials: MaterialLibrary, index: number): 
   disc.rotation.x = Math.PI / 2;
   group.add(disc);
   const caliper = new THREE.Mesh(
-    new THREE.BoxGeometry(radius * 0.3, width * 0.3, radius * 0.42),
+    new THREE.BoxGeometry(radius * 0.3, radius * 0.42, width * 0.3),
     materials.caliper,
   );
   caliper.position.set(0, radius * 0.48, width * 0.12);
@@ -317,7 +331,14 @@ export function buildCarModel(
   materials: MaterialLibrary,
   opts: { mobile?: boolean; kerb?: number } = {},
 ): CarModel {
+  // `group` is the rigid body frame: it carries the position and the
+  // orientation the simulation reports.  `body` holds the meshes, which are
+  // authored against the ground plane, and is offset by the height of the
+  // rigid body origin above the ground.
   const group = new THREE.Group();
+  const body = new THREE.Group();
+  body.position.y = -bodyGroundOffset(def);
+  group.add(body);
   const soft = buildSoftBody(def);
   const deformables: DeformableMesh[] = [];
   const parts = new Map<string, THREE.Object3D>();
@@ -336,8 +357,12 @@ export function buildCarModel(
 
   const stations = soft.stations;
   const sections = stations.map((s) => sectionPoints(s, []));
-  const bodyParts = stations.filter((s) => s.roofY <= 0);
-  const bodySections = sections.filter((_, i) => stations[i].roofY <= 0);
+  // The painted body covers the whole car.  The cabin stations contribute
+  // their lower section (floor to belt line) as well - only the part above
+  // the belt line belongs to the greenhouse, and leaving it out would leave
+  // a hole in the middle of the car.
+  const bodyParts = stations;
+  const bodySections = sections;
 
   // ---------------------------------------------------------------- body ----
   const segs = segmentStations(bodyParts);
@@ -355,7 +380,7 @@ export function buildCarModel(
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.name = `body:${seg.part}`;
-    group.add(mesh);
+    body.add(mesh);
     const binding = bindToNodes(geo, soft.nodes);
     deformables.push({
       mesh,
@@ -371,7 +396,7 @@ export function buildCarModel(
       if (!parts.has(partId)) {
         const holder = new THREE.Group();
         holder.name = partId;
-        group.add(holder);
+        body.add(holder);
         parts.set(partId, holder);
       }
       const holder = parts.get(partId)!;
@@ -447,11 +472,11 @@ export function buildCarModel(
       const glassMesh = new THREE.Mesh(glassGeo, materials.glass);
       glassMesh.name = 'glass';
       glassMesh.renderOrder = 3;
-      group.add(glassMesh);
+      body.add(glassMesh);
       const roofMesh = new THREE.Mesh(roofGeo, materials.paint);
       roofMesh.castShadow = true;
       roofMesh.name = 'roof';
-      group.add(roofMesh);
+      body.add(roofMesh);
       parts.set('glass', glassMesh);
       parts.set('roof', roofMesh);
 
@@ -481,23 +506,41 @@ export function buildCarModel(
   const halfW = def.width * 0.5;
   const deckY = def.profile.belt;
 
+  // The bumpers have to line up with the lofted body: the profile narrows
+  // towards the nose and the tail, so a bumper sized from `def.width` would
+  // stick out past the bodywork like a beam.  Derive the width and the
+  // position from the first / last cross section instead.
+  const sectionHalfWidth = (sec: number[]) => {
+    let m = 0;
+    for (let j = 0; j < sec.length; j += 2) m = Math.max(m, Math.abs(sec[j]));
+    return m;
+  };
+  const frontStation = stations[stations.length - 1];
+  const rearStation = stations[0];
+  const noseHalf = sectionHalfWidth(sections[sections.length - 1]);
+  const tailHalf = sectionHalfWidth(sections[0]);
+
   // bumpers
+  // the vehicle frame is +X forward, +Y up, +Z right, so a bumper is deep
+  // along X and spans the body width along Z.  They are tucked against the
+  // nose / tail so they read as a band of bodywork instead of a beam
+  // sticking out of the car.
   const bumperF = new THREE.Mesh(
-    roundedBox(def.width * 0.92, 0.28, 0.3, 0.09),
+    roundedBox(0.26, 0.26, noseHalf * 2, 0.08),
     materials.plastic,
   );
-  bumperF.position.set(halfL - 0.06, def.profile.floor + 0.16, 0);
+  bumperF.position.set(frontStation.x - 0.13, frontStation.yb + 0.13, 0);
   bumperF.castShadow = true;
-  group.add(bumperF);
+  body.add(bumperF);
   parts.set('bumperF', bumperF);
 
   const bumperR = new THREE.Mesh(
-    roundedBox(def.width * 0.9, 0.28, 0.3, 0.09),
+    roundedBox(0.26, 0.26, tailHalf * 2, 0.08),
     materials.plastic,
   );
-  bumperR.position.set(-halfL + 0.06, def.profile.floor + 0.16, 0);
+  bumperR.position.set(rearStation.x + 0.13, rearStation.yb + 0.13, 0);
   bumperR.castShadow = true;
-  group.add(bumperR);
+  body.add(bumperR);
   parts.set('bumperR', bumperR);
 
   // side skirts
@@ -506,10 +549,10 @@ export function buildCarModel(
     materials.plastic,
   );
   skirt.position.set(0, def.profile.floor + 0.08, halfW * 0.96);
-  group.add(skirt);
+  body.add(skirt);
   const skirt2 = skirt.clone();
   skirt2.position.z = -halfW * 0.96;
-  group.add(skirt2);
+  body.add(skirt2);
 
   // mirrors
   for (const side of [-1, 1]) {
@@ -518,11 +561,11 @@ export function buildCarModel(
       materials.plastic,
     );
     stalk.position.set(def.profile.cabinFront - 0.15, deckY + 0.08, side * (halfW * 0.94));
-    group.add(stalk);
+    body.add(stalk);
     const mirror = new THREE.Mesh(roundedBox(0.12, 0.09, 0.16, 0.035), materials.paint);
     mirror.position.set(def.profile.cabinFront - 0.15, deckY + 0.12, side * (halfW * 1.06));
     mirror.castShadow = true;
-    group.add(mirror);
+    body.add(mirror);
     parts.set(side < 0 ? 'mirrorL' : 'mirrorR', mirror);
   }
 
@@ -533,7 +576,7 @@ export function buildCarModel(
   );
   exhaust.rotation.z = Math.PI / 2;
   exhaust.position.set(-halfL + 0.02, def.profile.floor + 0.04, halfW * 0.42);
-  group.add(exhaust);
+  body.add(exhaust);
   parts.set('exhaust', exhaust);
 
   // spoiler
@@ -554,7 +597,7 @@ export function buildCarModel(
       spoiler.add(support);
     }
   }
-  group.add(spoiler);
+  body.add(spoiler);
   parts.set('spoiler', spoiler);
 
   // ---------------------------------------------------------------- lights --
@@ -563,7 +606,7 @@ export function buildCarModel(
   for (const side of [-1, 1]) {
     const head = new THREE.Mesh(roundedBox(0.16, 0.16, 0.34, 0.06), materials.headlight);
     head.position.set(headX, headY, side * halfW * 0.62);
-    group.add(head);
+    body.add(head);
     lights.head.push(head);
 
     const fog = new THREE.Mesh(
@@ -572,34 +615,34 @@ export function buildCarModel(
     );
     fog.rotation.z = Math.PI / 2;
     fog.position.set(halfL - 0.1, def.profile.floor + 0.2, side * halfW * 0.32);
-    group.add(fog);
+    body.add(fog);
     lights.fog.push(fog);
 
     const ind = new THREE.Mesh(roundedBox(0.07, 0.12, 0.16, 0.03), materials.indicator);
     ind.position.set(headX - 0.02, headY - 0.16, side * halfW * 0.82);
-    group.add(ind);
+    body.add(ind);
     (side < 0 ? lights.indicatorL : lights.indicatorR).push(ind);
   }
   // tail lights
   for (const side of [-1, 1]) {
     const tail = new THREE.Mesh(roundedBox(0.1, 0.18, 0.3, 0.05), materials.tail);
     tail.position.set(-halfL + 0.06, headY, side * halfW * 0.66);
-    group.add(tail);
+    body.add(tail);
     lights.tail.push(tail);
 
     const brake = new THREE.Mesh(roundedBox(0.06, 0.1, 0.24, 0.03), materials.brake);
     brake.position.set(-halfL + 0.11, headY, side * halfW * 0.66);
-    group.add(brake);
+    body.add(brake);
     lights.brake.push(brake);
 
     const rev = new THREE.Mesh(roundedBox(0.05, 0.08, 0.12, 0.02), materials.reverse);
     rev.position.set(-halfL + 0.1, headY - 0.16, side * halfW * 0.3);
-    group.add(rev);
+    body.add(rev);
     lights.reverse.push(rev);
 
     const indR = new THREE.Mesh(roundedBox(0.07, 0.12, 0.16, 0.03), materials.indicatorR);
     indR.position.set(-halfL + 0.08, headY - 0.16, side * halfW * 0.82);
-    group.add(indR);
+    body.add(indR);
     (side < 0 ? lights.indicatorL : lights.indicatorR).push(indR);
   }
 
@@ -609,8 +652,8 @@ export function buildCarModel(
       const spot = new THREE.SpotLight(0xfff0d0, 0, 60, 0.42, 0.45, 1.4);
       spot.position.set(headX, headY, side * halfW * 0.6);
       spot.target.position.set(headX + 24, -2.5, side * halfW * 1.4);
-      group.add(spot);
-      group.add(spot.target);
+      body.add(spot);
+      body.add(spot.target);
       lights.headlightSpots.push(spot);
     }
   }
@@ -630,7 +673,7 @@ export function buildCarModel(
       (i % 2 === 0 ? lights.barRed : lights.barBlue).push(seg);
     }
     bar.position.set(def.profile.cabinFront - 0.5, def.profile.roof + 0.07, 0);
-    group.add(bar);
+    body.add(bar);
     parts.set('lightbar', bar);
   }
 
@@ -692,20 +735,23 @@ export function buildCarModel(
   );
   console3.position.set(def.profile.cabinFront - 1.0, def.profile.floor + 0.2, 0);
   interior.add(console3);
-  group.add(interior);
+  body.add(interior);
   parts.set('interior', interior);
 
   // ---------------------------------------------------------------- wheels --
-  const wheelGroups: THREE.Group[] = [];
+  // The wheel mesh is a lathe around the local Y axis, which is rotated onto
+  // the lateral Z axis, so the tyre rolls about Z.  The pivot steers about
+  // the vertical axis and the inner group spins about the axle.
+  const wheels: CarWheel[] = [];
   for (let i = 0; i < def.wheels.length; i++) {
     const w = def.wheels[i];
-    const holder = new THREE.Group();
-    holder.position.set(w.x, def.profile.floor - 0.02, w.z);
-    const spin = makeWheel(def, materials, i);
-    spin.position.y = w.radius;
-    holder.add(spin);
-    group.add(holder);
-    wheelGroups.push(holder);
+    const pivot = new THREE.Group();
+    pivot.position.set(w.x, 0, w.z);
+    const spin = new THREE.Group();
+    spin.add(makeWheel(def, materials, i));
+    pivot.add(spin);
+    body.add(pivot);
+    wheels.push({ pivot, spin });
   }
 
   // number plate
@@ -715,12 +761,13 @@ export function buildCarModel(
   );
   plate.position.set(-halfL + 0.02, def.profile.floor + 0.2, 0);
   plate.rotation.y = -Math.PI / 2;
-  group.add(plate);
+  body.add(plate);
   parts.set('plate', plate);
 
   const model: CarModel = {
     group,
-    wheelGroups,
+    body,
+    wheels,
     deformables,
     lights,
     materials,
@@ -747,6 +794,47 @@ export function buildCarModel(
 }
 
 /**
+ * Puts a car model into the state a vehicle snapshot describes: the body is
+ * moved and rotated, the deformed panels are skinned and the wheels are
+ * placed on their suspension.
+ */
+export function applySnapshotToModel(
+  model: CarModel,
+  snapshot: VehicleSnapshot,
+  kernel: WasmKernel,
+  nodeBlock: number,
+  time = 0,
+) {
+  model.group.position.set(snapshot.position[0], snapshot.position[1], snapshot.position[2]);
+  model.group.quaternion.set(
+    snapshot.quaternion[0],
+    snapshot.quaternion[1],
+    snapshot.quaternion[2],
+    snapshot.quaternion[3],
+  );
+  // the meshes are authored against the ground plane, so they follow the
+  // height of the rigid body origin above the ground
+  model.body.position.y = -snapshot.groundOffset;
+
+  updateCarModel(model, snapshot, kernel, nodeBlock, model.soft.nodes.length);
+  updateCarLights(model, snapshot, time);
+
+  for (let i = 0; i < model.wheels.length && i < snapshot.wheels.length; i++) {
+    const w = snapshot.wheels[i];
+    const wheel = model.wheels[i];
+    // the wheel centre follows the suspension travel
+    wheel.pivot.position.y = w.axleY;
+    // a positive steer angle turns the wheel towards +Z (right), which is a
+    // negative rotation about the vertical axis
+    if (i < 2) wheel.pivot.rotation.y = -w.steerAngle;
+    // the tyre rolls about the lateral Z axis.  The solver reports the spin
+    // with the opposite sign of a right handed rotation, so the visual angle
+    // is negated to roll the wheel the right way.
+    wheel.spin.rotation.z = -w.rotation;
+  }
+}
+
+/**
  * Applies the deformed node positions to a car model (CPU skinning through the
  * WASM kernel) and updates the lights.
  */
@@ -757,13 +845,29 @@ export function updateCarModel(
   nodeBlock: number,
   nodeCount: number,
 ) {
+  const n = model.soft.nodes.length;
+
+  // The rest positions of the lattice never change, but the memory may have
+  // grown and moved, so they are refreshed into their own block each frame.
+  const rest = model.restBlock ?? (model.restBlock = kernel.alloc(n * 3 * 4));
+  const restBase = rest >> 2;
+
+  // NOTE: allocating can grow the WebAssembly memory, and growing detaches
+  // every typed array view on the old buffer.  The views therefore have to be
+  // taken *after* the last allocation, otherwise the writes below are
+  // silently dropped and the skinning works on stale rest positions.
   const f = kernel.f32;
   const base = nodeBlock >> 2;
-  const n = model.soft.nodes.length;
   for (let i = 0; i < n; i++) {
     f[base + i] = snapshot.nodes[i * 3];
     f[base + n + i] = snapshot.nodes[i * 3 + 1];
     f[base + 2 * n + i] = snapshot.nodes[i * 3 + 2];
+  }
+  for (let i = 0; i < n; i++) {
+    const node = model.soft.nodes[i];
+    f[restBase + i] = node.x;
+    f[restBase + n + i] = node.y;
+    f[restBase + 2 * n + i] = node.z;
   }
 
   for (const d of model.deformables) {
@@ -818,7 +922,7 @@ export function updateCarModel(
     const dstPtr = s.dst;
     const nrmPtr = s.nrm;
 
-    kernel.ex.skinMesh(count, srcPtr, idxPtr, wPtr, dstPtr, nodeBlock, nodeCount);
+    kernel.ex.skinMesh(count, srcPtr, idxPtr, wPtr, dstPtr, nodeBlock, rest, nodeCount);
     if (index && indexCount > 0) {
       kernel.ex.computeNormals(dstPtr, s.index, indexCount, nrmPtr, count);
     }

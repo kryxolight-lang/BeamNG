@@ -126,37 +126,52 @@ function floorAt(spec: ProfileSpec, x: number): number {
 
 /** Which body panel does this x belong to? */
 function partAt(spec: ProfileSpec, x: number): BodyPartId {
-  const t = (x - spec.rearX) / (spec.frontX - spec.rearX);
+  const span = spec.frontX - spec.rearX;
+  const t = (x - spec.rearX) / span;
   const S = spec.style;
+  // The panels follow the real car layout: the tailgate / boot ends where
+  // the cabin starts, the doors sit between the B- and the A-pillar and the
+  // bonnet starts at the front axle.  Deriving them from the geometry keeps
+  // the bodywork in the right place for every wheelbase.
+  const rearAxleT = (spec.rearAxleX - spec.rearX) / span;
+  const frontAxleT = (spec.frontAxleX - spec.rearX) / span;
+  const cabinRearT = (spec.cabinRear - spec.rearX) / span;
+  const cabinFrontT = (spec.cabinFront - spec.rearX) / span;
+  // the B-pillar sits a little behind the middle of the cabin
+  const bPillarT = cabinRearT + (cabinFrontT - cabinRearT) * 0.46;
+
+  if (t < 0.06) return 'bumperR';
+  if (t > 0.965) return 'bumperF';
   if (S === 'truck') {
-    if (t < 0.07) return 'bumperR';
-    if (t < 0.42) return 'trunk';
-    if (t < 0.58) return 'quarter';
-    if (t < 0.8) return 'door';
-    if (t < 0.9) return 'fender';
-    if (t < 0.965) return 'hood';
-    return 'bumperF';
+    // pickup: the bed runs from the tailgate to the cabin
+    if (t < cabinRearT) return 'trunk';
+    if (t < bPillarT) return 'quarter';
+    if (t < cabinFrontT) return 'door';
+    if (t < frontAxleT) return 'fender';
+    return 'hood';
   }
   if (S === 'van' || S === 'bus' || S === 'box') {
-    if (t < 0.06) return 'bumperR';
-    if (t < 0.74) return 'quarter';
-    if (t < 0.88) return 'door';
-    if (t < 0.965) return 'hood';
-    return 'bumperF';
+    if (t < bPillarT) return 'quarter';
+    if (t < cabinFrontT) return 'door';
+    if (t < frontAxleT) return 'fender';
+    return 'hood';
   }
   if (S === 'kart') {
-    if (t < 0.12) return 'bumperR';
-    if (t < 0.86) return 'door';
-    return 'bumperF';
+    if (t < frontAxleT) return 'door';
+    return 'fender';
   }
   // hatch / sedan / coupe / wedge / roadster / hotrod
-  if (t < 0.09) return 'bumperR';
-  if (t < 0.27) return 'trunk';
-  if (t < 0.55) return 'quarter';
-  if (t < 0.79) return 'door';
-  if (t < 0.89) return 'fender';
-  if (t < 0.965) return 'hood';
-  return 'bumperF';
+  if (S === 'hatch' || S === 'roadster' || S === 'hotrod') {
+    // the tailgate reaches down to the rear wheel arch
+    if (t < rearAxleT) return 'trunk';
+  } else {
+    // sedan / coupe: a separate boot behind the cabin
+    if (t < cabinRearT) return 'trunk';
+  }
+  if (t < bPillarT) return 'quarter';
+  if (t < cabinFrontT) return 'door';
+  if (t < frontAxleT) return 'fender';
+  return 'hood';
 }
 
 export function buildProfile(spec: ProfileSpec): Station[] {

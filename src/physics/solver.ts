@@ -9,6 +9,7 @@
 import { clamp, clamp01, lerp } from '../core/math';
 import { SURFACES, Terrain, type SurfaceType } from '../world/terrain';
 import { buildSoftBody, type SoftBodyDef } from '../vehicles/softbody';
+import { axleHeight, bodyGroundOffset } from '../vehicles/frame';
 import { computeTire, rollingResistance, type TireOutput } from './tire';
 import {
   autoShift,
@@ -56,7 +57,8 @@ export interface WheelRuntime {
   damage: number;
   flat: boolean;
   surface: SurfaceType;
-  offsetY: number;
+  /** wheel centre height in the ground referenced mesh frame */
+  axleY: number;
   /** largest longitudinal force the tyre can transmit (friction limit, N) */
   tractionLimit: number;
   /** world contact point */
@@ -231,9 +233,16 @@ export class Vehicle {
   baseFinal = 1;
   baseRatios: number[] = [];
   baseBoost = 0;
+  baseSpool = 0;
   baseDownforce = 0;
   /** steering pull caused by asymmetric damage */
   steerPull = 0;
+  /**
+   * Height of the rigid body origin above the ground.  The meshes are built
+   * against the ground plane, so the renderer and the collision hull have to
+   * be offset by this amount to line up with the physics.
+   */
+  groundOffset = 0;
   /** last control input (for HUD / snapshot) */
   lastControl: ControlInput = {
     steer: 0,
@@ -251,6 +260,8 @@ export class Vehicle {
   aiTarget: [number, number, number] = [0, 0, 0];
   aiRoad = -1;
   aiTimer = 0;
+  /** distance from the centre line of the road the AI is following */
+  aiOffset = 0;
   aiSpeed = 12;
 
   constructor(def: VehicleDef, soft: SoftBodyDef, id: string, player: boolean) {
@@ -258,6 +269,7 @@ export class Vehicle {
     this.soft = soft;
     this.id = id;
     this.player = player;
+    this.groundOffset = bodyGroundOffset(def);
 
     const n = soft.nodes.length;
     this.nodeCount = n;
@@ -345,7 +357,7 @@ export class Vehicle {
         damage: 0,
         flat: false,
         surface: 'asphalt',
-        offsetY: 0,
+        axleY: 0,
         cx: 0,
         cy: 0,
         cz: 0,
@@ -367,6 +379,7 @@ export class Vehicle {
     this.baseFinal = def.gearbox.final;
     this.baseRatios = def.gearbox.ratios.slice();
     this.baseBoost = def.engine.turbo?.boost ?? 0;
+    this.baseSpool = def.engine.turbo?.spool ?? 0;
     this.baseDownforce = def.downforce;
 
     this.fuel = 1;
@@ -520,7 +533,14 @@ export class Solver {
     }));
   }
 
-  addVehicle(def: VehicleDef, id: string, player: boolean, position: [number, number, number], heading: number) {
+  addVehicle(
+    def: VehicleDef,
+    id: string,
+    player: boolean,
+    position: [number, number, number],
+    heading: number,
+    aiRoad = -1,
+  ) {
     const soft = buildSoftBody(def);
     const v = new Vehicle(def, soft, id, player);
     v.px = position[0];
@@ -531,6 +551,7 @@ export class Solver {
     v.qy = Math.sin(h);
     this.allocateWasm(v);
     this.settleVehicle(v);
+    v.aiRoad = aiRoad;
     this.vehicles.push(v);
     return v;
   }
@@ -718,7 +739,8 @@ export class Solver {
       }
       w.lastCompression = compression;
       w.compression = compression;
-      w.offsetY = compression;
+      // the renderer draws the wheel in the ground referenced mesh frame
+      w.axleY = axleHeight(v.def, i, compression, v.groundOffset);
 
       // ---- tyre forces -----------------------------------------------------
       const cxp = mountX - nx * w.def.radius;
@@ -751,6 +773,8 @@ export class Solver {
 
       const surface = SURFACES[ground.surface] ?? SURFACES.asphalt;
       const driveTorque = w.def.drive ? w.driveTorque : 0;
+      // the handbrake locks the rear wheels, so it brakes them as well
+      const handbrake = control.handbrake > 0.5 && i >= 2 ? 0.9 : 0;
 
       const tireIn = {
         vLong,
@@ -763,7 +787,7 @@ export class Solver {
         temp: w.temp,
         damage: w.damage,
         flat: w.flat,
-        brakeTorque: w.def.brakeTorque * control.brake * v.brakeBias,
+        brakeTorque: w.def.brakeTorque * (control.brake * v.brakeBias + handbrake),
         driveTorque,
         inertia: Math.max(0.4, w.def.radius * w.def.radius * w.def.width * 620),
         dt,
@@ -932,6 +956,10 @@ export class Solver {
       f[pRest + n + i] = v.restY[i];
       f[pRest + 2 * n + i] = v.restZ[i];
     }
+    // the lattice is authored against the ground plane, while the rigid body
+    // origin sits `groundOffset` above it, so the world transform is offset
+    // along the body up axis
+    const off = v.groundOffset;
     this.kernel.ex.transformNodes(
       n,
       v.pRest,
@@ -942,9 +970,9 @@ export class Solver {
       v.qy,
       v.qz,
       v.qw,
-      v.px,
-      v.py,
-      v.pz,
+      v.px - off * v.upX,
+      v.py - off * v.upY,
+      v.pz - off * v.upZ,
     );
   }
 
@@ -1663,16 +1691,13 @@ export class Solver {
     // effective mass along the normal
     const rn = this.crossWithInertia(v, rx, ry, rz, nx, ny, nz);
     const invMassN = v.invMass + rn;
-    const j = vn < 0 ? (-(1 + restitution) * vn) / Math.max(0.0001, invMassN) : 0;
+    const j = vn < 0 ? (-(1 + restitution) * vn) / Math.max(1e-6, invMassN) : 0;
 
     if (j > 0) {
       v.vx += nx * j * v.invMass;
       v.vy += ny * j * v.invMass;
       v.vz += nz * j * v.invMass;
-      const ax = ry * (nz * j) - rz * (ny * j);
-      const ay = rz * (nx * j) - rx * (nz * j);
-      const az = rx * (ny * j) - ry * (nx * j);
-      const aw = this.rotateToWorld(v, ax * v.invIxx, ay * v.invIyy, az * v.invIzz);
+      const aw = this.angularImpulse(v, rx, ry, rz, nx * j, ny * j, nz * j);
       v.wx += aw.x;
       v.wy += aw.y;
       v.wz += aw.z;
@@ -1684,10 +1709,20 @@ export class Solver {
       const tLen = Math.hypot(tx, ty, tz);
       if (tLen > 0.01) {
         const mu = 0.55;
-        const jt = Math.min(j * mu, tLen / Math.max(0.0001, v.invMass));
-        v.vx -= (tx / tLen) * jt * v.invMass;
-        v.vy -= (ty / tLen) * jt * v.invMass;
-        v.vz -= (tz / tLen) * jt * v.invMass;
+        const tnx = tx / tLen;
+        const tny = ty / tLen;
+        const tnz = tz / tLen;
+        // tangential effective mass so the friction impulse cannot blow up
+        const rt = this.crossWithInertia(v, rx, ry, rz, tnx, tny, tnz);
+        const invMassT = v.invMass + rt;
+        const jt = Math.min(j * mu, tLen / Math.max(1e-6, invMassT));
+        v.vx -= tnx * jt * v.invMass;
+        v.vy -= tny * jt * v.invMass;
+        v.vz -= tnz * jt * v.invMass;
+        const awt = this.angularImpulse(v, rx, ry, rz, -tnx * jt, -tny * jt, -tnz * jt);
+        v.wx += awt.x;
+        v.wy += awt.y;
+        v.wz += awt.z;
       }
     }
 
@@ -1793,7 +1828,7 @@ export class Solver {
     const rnb = this.crossWithInertia(b, rbx, rby, rbz, nx, ny, nz);
     const invMassN = a.invMass + b.invMass + rna + rnb;
     const restitution = 0.12;
-    const j = vn < 0 ? (-(1 + restitution) * vn) / Math.max(0.0001, invMassN) : 0;
+    const j = vn < 0 ? (-(1 + restitution) * vn) / Math.max(1e-6, invMassN) : 0;
 
     if (j > 0) {
       a.vx -= nx * j * a.invMass;
@@ -1803,17 +1838,11 @@ export class Solver {
       b.vy += ny * j * b.invMass;
       b.vz += nz * j * b.invMass;
 
-      const tax = ray * (nz * j) - raz * (ny * j);
-      const tay = raz * (nx * j) - rax * (nz * j);
-      const taz = rax * (ny * j) - ray * (nx * j);
-      const awa = this.rotateToWorld(a, -tax * a.invIxx, -tay * a.invIyy, -taz * a.invIzz);
+      const awa = this.angularImpulse(a, rax, ray, raz, -nx * j, -ny * j, -nz * j);
       a.wx += awa.x;
       a.wy += awa.y;
       a.wz += awa.z;
-      const tbx = rby * (nz * j) - rbz * (ny * j);
-      const tby = rbz * (nx * j) - rbx * (nz * j);
-      const tbz = rbx * (ny * j) - rby * (nx * j);
-      const awb = this.rotateToWorld(b, tbx * b.invIxx, tby * b.invIyy, tbz * b.invIzz);
+      const awb = this.angularImpulse(b, rbx, rby, rbz, nx * j, ny * j, nz * j);
       b.wx += awb.x;
       b.wy += awb.y;
       b.wz += awb.z;
@@ -2005,17 +2034,45 @@ export class Solver {
     return l;
   }
 
-  crossWithInertia(v: Vehicle, rx: number, ry: number, rz: number, nx: number, ny: number, nz: number) {
-    // r x n
-    const cx = ry * nz - rz * ny;
-    const cy = rz * nx - rx * nz;
-    const cz = rx * ny - ry * nx;
-    // convert to local, apply inverse inertia, back to world
+  /**
+   * World-space angular velocity change produced by an impulse `i` applied at
+   * the body-relative arm `r`.  The inertia tensor is diagonal in the body
+   * frame, so the cross product has to be rotated into the body frame before
+   * the inverse inertia is applied and rotated back afterwards.
+   */
+  angularImpulse(
+    v: Vehicle,
+    rx: number,
+    ry: number,
+    rz: number,
+    ix: number,
+    iy: number,
+    iz: number,
+  ) {
+    // r x i  (world)
+    const cx = ry * iz - rz * iy;
+    const cy = rz * ix - rx * iz;
+    const cz = rx * iy - ry * ix;
     const l = this.rotateToLocal(v, cx, cy, cz);
     const scaled = { x: l.x * v.invIxx, y: l.y * v.invIyy, z: l.z * v.invIzz };
-    const w = this.rotateToWorld(v, scaled.x, scaled.y, scaled.z);
-    // dot with n
-    return w.x * nx + w.y * ny + w.z * nz;
+    return this.rotateToWorld(v, scaled.x, scaled.y, scaled.z);
+  }
+
+  /**
+   * Effective inverse mass along the contact normal.
+   *
+   * For a rigid body the constraint is
+   *   1/m_eff = 1/m + n . ((I^-1 (r x n)) x r)
+   * The last term is always positive (it equals `(r x n) . (I^-1 (r x n))`),
+   * so the denominator can never collapse and the solver cannot explode.
+   */
+  crossWithInertia(v: Vehicle, rx: number, ry: number, rz: number, nx: number, ny: number, nz: number) {
+    const w = this.angularImpulse(v, rx, ry, rz, nx, ny, nz);
+    // (I^-1 (r x n)) x r
+    const kx = w.y * rz - w.z * ry;
+    const ky = w.z * rx - w.x * rz;
+    const kz = w.x * ry - w.y * rx;
+    return kx * nx + ky * ny + kz * nz;
   }
 
   integrateQuaternion(v: Vehicle, dt: number) {
@@ -2058,8 +2115,8 @@ export class Solver {
     if (!pts || pts.length === 0) return control;
 
     if (v.aiTimer <= 0 || !v.aiTarget) {
-      v.aiTimer = 3;
-      // pick the closest point ahead on this road
+      v.aiTimer = 0.6;
+      // find the closest point on this road ...
       let best = 0;
       let bestD = Infinity;
       for (let i = 0; i < pts.length; i++) {
@@ -2069,24 +2126,44 @@ export class Solver {
           best = i;
         }
       }
-      const next = (best + 1) % pts.length;
-      v.aiTarget = [pts[next][0], pts[next][1], pts[next][2]];
+      // ... and aim a little way further along it so the car follows the
+      // bend instead of chasing a single point
+      let ahead = best;
+      let travelled = 0;
+      for (let k = 1; k < pts.length; k++) {
+        const prev = pts[(best + k - 1) % pts.length];
+        const cur = pts[(best + k) % pts.length];
+        travelled += Math.hypot(cur[0] - prev[0], cur[2] - prev[2]);
+        ahead = (best + k) % pts.length;
+        if (travelled > 24) break;
+      }
+      v.aiTarget = [pts[ahead][0], pts[ahead][1], pts[ahead][2]];
       v.aiSpeed = 12 + Math.random() * 10;
+      // how far the car has drifted away from the centre line
+      let off = Infinity;
+      for (const p of pts) {
+        const d = Math.hypot(p[0] - v.px, p[2] - v.pz);
+        if (d < off) off = d;
+      }
+      v.aiOffset = off;
     }
 
     const dx = v.aiTarget[0] - v.px;
     const dz = v.aiTarget[2] - v.pz;
     const dist = Math.hypot(dx, dz);
-    if (dist < 8) {
+    if (dist < 6) {
       v.aiTimer = 0;
     }
-    // steer towards the target
-    const desired = Math.atan2(dx, dz);
-    const current = Math.atan2(v.forwardX, v.forwardZ);
+    // Steer towards the target.  A body yaw of h points along
+    // (cos h, 0, -sin h), so the heading of a world direction (dx, dz) is
+    // atan2(-dz, dx).  Turning right decreases the yaw, which is why the
+    // steering input is the negated difference.
+    const desired = Math.atan2(-dz, dx);
+    const current = Math.atan2(-v.forwardZ, v.forwardX);
     let diff = desired - current;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    control.steer = clamp(diff * 1.6, -1, 1);
+    control.steer = clamp(-diff * 1.6, -1, 1);
 
     const targetSpeed = v.aiSpeed;
     if (v.speed < targetSpeed) {
@@ -2094,9 +2171,9 @@ export class Solver {
     } else if (v.speed > targetSpeed + 4) {
       control.brake = 0.3;
     }
-    // keep the car on the road
-    const off = Math.abs(v.aiTarget[0] - v.px) + Math.abs(v.aiTarget[2] - v.pz);
-    if (off > 25) control.brake = 0.4;
+    // keep the car on the road: slow down when it has drifted off the
+    // centre line, otherwise it will never find its way back
+    if (v.aiOffset > 12) control.brake = 0.35;
     return control;
   }
 
@@ -2209,12 +2286,18 @@ export class Solver {
         v.wheels[i].def.stiffness = this.baseStiffnessOf(v, i) * k;
         v.wheels[i].def.damping = this.baseDampingOf(v, i) * Math.sqrt(k);
       }
+      v.groundOffset = bodyGroundOffset(v.def);
     }
     if (tune.rideHeight !== undefined) {
       for (let i = 0; i < v.wheels.length; i++) {
         const y = this.baseYOf(v, i);
-        v.wheels[i].def.y = y + (y > 0 ? tune.rideHeight * 0.05 : -tune.rideHeight * 0.05);
+        const mount = y + (y > 0 ? tune.rideHeight * 0.05 : -tune.rideHeight * 0.05);
+        v.wheels[i].def.y = mount;
+        // the mount height is part of the rigid body frame, so the local
+        // mount has to follow it
+        v.wheels[i].ly = mount;
       }
+      v.groundOffset = bodyGroundOffset(v.def);
     }
     if (tune.camber !== undefined) v.camber = tune.camber;
     if (tune.toe !== undefined) v.toe = tune.toe;
@@ -2222,8 +2305,10 @@ export class Solver {
     if (tune.diffLock !== undefined) this.diffLock = Math.max(0, Math.min(1, tune.diffLock));
     if (tune.finalDrive !== undefined) def.gearbox.final = this.baseFinalOf(v) * tune.finalDrive;
     if (tune.gearSpacing !== undefined) {
+      // a spacing of 1 keeps the stock ratios, larger values pull them
+      // closer together (shorter gears), smaller ones spread them out
       const k = Math.max(0.2, tune.gearSpacing);
-      def.gearbox.ratios = this.baseRatiosOf(v).map((r) => 1 / (1 + (1 - r) * (k - 1)));
+      def.gearbox.ratios = this.baseRatiosOf(v).map((r) => 1 + (r - 1) * k);
     }
     if (tune.gearRatios && tune.gearRatios.length) {
       def.gearbox.ratios = tune.gearRatios.slice();
@@ -2232,7 +2317,7 @@ export class Solver {
       def.engine.turbo.boost = this.baseBoostOf(v) * tune.turboBoost;
     }
     if (tune.turboSize !== undefined && def.engine.turbo) {
-      def.engine.turbo.spool = Math.max(0.05, Math.min(1.2, tune.turboSize * 0.4));
+      def.engine.turbo.spool = Math.max(0.05, Math.min(1.2, this.baseSpoolOf(v) * tune.turboSize));
     }
     if (tune.downforce !== undefined) def.downforce = this.baseDownforceOf(v) * tune.downforce;
   }
@@ -2257,6 +2342,9 @@ export class Solver {
   }
   private baseBoostOf(v: Vehicle) {
     return v.baseBoost;
+  }
+  private baseSpoolOf(v: Vehicle) {
+    return v.baseSpool;
   }
   private baseDownforceOf(v: Vehicle) {
     return v.baseDownforce;
@@ -2295,7 +2383,8 @@ export class Solver {
         damage: w.damage,
         flat: w.flat,
         surface: w.surface,
-        offsetY: w.offsetY,
+        axleY: w.axleY,
+        contactY: w.cy,
       }));
       const detached: DetachedPartState[] = v.detached.map((d) => ({
         part: d.part,
@@ -2313,6 +2402,7 @@ export class Solver {
       out.push({
         id: v.id,
         position: [v.px, v.py, v.pz],
+        groundOffset: v.groundOffset,
         quaternion: [v.qx, v.qy, v.qz, v.qw],
         velocity: [v.vx, v.vy, v.vz],
         angular: [v.wx, v.wy, v.wz],

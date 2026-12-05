@@ -72,8 +72,9 @@ export class PhysicsClient {
     player: boolean,
     position: [number, number, number],
     heading: number,
+    aiRoad?: number,
   ) {
-    this.post({ type: 'addVehicle', def, id, player, position, heading });
+    this.post({ type: 'addVehicle', def, id, player, position, heading, aiRoad });
   }
 
   removeVehicle(id: string) {
