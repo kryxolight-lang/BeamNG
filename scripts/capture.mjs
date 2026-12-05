@@ -76,7 +76,34 @@ async function openGame(settings) {
   return page;
 }
 
-const telemetry = (page) => page.evaluate(() => window.beamng ?? null);
+/**
+ * Drops the on screen toasts.  They live for three and a half rendered
+ * seconds, which a software renderer stretches out enormously, so waiting
+ * for them would take minutes.  Removing them gives the same picture a
+ * player sees a moment later.
+ */
+async function clearNotifications(page) {
+  await page.evaluate(() => {
+    const box = document.getElementById('notifications');
+    if (box) box.innerHTML = '';
+  });
+}
+
+/**
+ * Waits until the on screen notifications have faded away on their own.
+ */
+async function waitForNoNotifications(page) {
+  const timeout = Number(process.env.CAPTURE_SETTLE ?? 25000);
+  try {
+    await page.waitForFunction(
+      () => (document.getElementById('notifications')?.childElementCount ?? 0) === 0,
+      { timeout, polling: 500 },
+    );
+  } catch {
+    await clearNotifications(page);
+  }
+  await sleep(500);
+}
 
 // ---------------------------------------------------------------------------
 // Pass 1 - the stills, with the shadows on
@@ -114,9 +141,8 @@ const telemetry = (page) => page.evaluate(() => window.beamng ?? null);
     await page.keyboard.press('KeyV');
     await sleep(600);
   }
-  // the camera toasts fade with the frame time, and the software renderer
-  // is slow, so they need a while to disappear
-  await sleep(Number(process.env.CAPTURE_SETTLE ?? 8000));
+  // the camera toasts would cover the car
+  await waitForNoNotifications(page);
   await page.screenshot({ path: 'artifacts/car-zoom-full.png' });
   await page.screenshot({
     path: 'artifacts/car-zoom.png',
@@ -142,16 +168,47 @@ const telemetry = (page) => page.evaluate(() => window.beamng ?? null);
   await page.waitForFunction(() => (window.beamng?.frame ?? 0) > 3, { timeout: 60000 });
   await sleep(1500);
 
-  await page.keyboard.down('KeyW');
-  // the renderer is slow, so the capture waits for the car to actually pick
-  // up speed instead of guessing a duration
-  for (let i = 0; i < 60; i++) {
-    await sleep(200);
-    const state = await telemetry(page);
-    if ((state?.speed ?? 0) > 4) break;
+  /**
+   * Reads the state of the last rendered frame from the HUD.  The telemetry
+   * runs ahead of the renderer, so the numbers on screen are the ones the
+   * screenshot is going to show.
+   */
+  const hudState = () =>
+    page.evaluate(() => {
+      const rows = [...document.querySelectorAll('#objective-list li')];
+      const crashRow = rows.find((li) => li.textContent?.includes('Crash'));
+      const progress = crashRow?.querySelector('.obj-progress')?.textContent ?? '0 / 0';
+      return {
+        speed: Number(document.getElementById('speed-value')?.textContent ?? 0),
+        crashes: Number(progress.split('/')[0].trim()) || 0,
+      };
+    });
+
+  let captured = false;
+  for (let attempt = 0; attempt < 3 && !captured; attempt++) {
+    await page.keyboard.down('KeyW');
+    // the renderer is slow, so the capture waits for the car to actually
+    // pick up speed instead of guessing a duration
+    for (let i = 0; i < 150; i++) {
+      await sleep(150);
+      const state = await hudState();
+      // a crash means the car left the road, so the shot is retaken
+      if (state.crashes > 0) break;
+      if (state.speed >= 15) {
+        // the "Free Roam" toast would sit in the middle of the shot
+        await clearNotifications(page);
+        await page.screenshot({ path: 'artifacts/gameplay.png' });
+        captured = true;
+        break;
+      }
+    }
+    await page.keyboard.up('KeyW');
+    if (captured) break;
+    // back to the spawn point for another try
+    await page.keyboard.press('KeyT');
+    await sleep(2500);
   }
-  await page.screenshot({ path: 'artifacts/gameplay.png' });
-  await page.keyboard.up('KeyW');
+  if (!captured) console.warn('the car never reached the road, keeping the old shot');
 
   await page.close();
 }

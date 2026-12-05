@@ -49,6 +49,18 @@ node scripts/test-wasm.mjs   # numerical regression suite for the kernel
 node scripts/smoke-test.mjs   # headless regression suite for the whole simulation
 ```
 
+The browser suite and the screenshot workflow need a production build:
+
+```bash
+npm run build && npm run preview &
+node scripts/browser/validate.mjs   # 30 checks against the running build
+node scripts/capture.mjs            # refreshes the screenshots in artifacts/
+```
+
+`scripts/capture.mjs` owns the published screenshots in `artifacts/`.  The
+validation run writes its own diagnostic shots to `artifacts/validation/`,
+which is not tracked.
+
 ## Controls
 
 | Action | Keyboard | Touch |

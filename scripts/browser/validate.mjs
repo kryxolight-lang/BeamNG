@@ -18,7 +18,9 @@ const require = createRequire(import.meta.url);
 const puppeteer = require('puppeteer-core');
 
 const BASE = process.argv[2] ?? 'http://127.0.0.1:4173';
-const OUT = join(process.cwd(), 'artifacts');
+// the published screenshots in artifacts/ belong to scripts/capture.mjs, so
+// the diagnostic shots of this run go into a folder of their own
+const OUT = join(process.cwd(), 'artifacts', 'validation');
 
 let failures = 0;
 let checks = 0;

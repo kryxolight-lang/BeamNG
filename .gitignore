@@ -8,3 +8,4 @@ dist-ssr
 *.tsbuildinfo
 .vercel
 stats.html
+artifacts/validation
